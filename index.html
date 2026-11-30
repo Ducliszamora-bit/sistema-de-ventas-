@@ -775,7 +775,17 @@
               ? "Correo o contraseña incorrectos."
               : error.code === "auth/weak-password"
                 ? "La contraseña debe tener al menos 6 caracteres."
-                : "No se pudo iniciar sesión. Revisa el correo y la configuración.";
+                : error.code === "auth/configuration-not-found"
+                  ? "Firebase Authentication no está configurado. Habilita 'Correo electrónico/contraseña' y la API Identity Toolkit."
+                : error.code === "auth/operation-not-allowed"
+                  ? "Firebase bloqueó este método: habilita Correo electrónico/contraseña en Authentication > Métodos de acceso."
+                  : error.code === "auth/invalid-api-key"
+                    ? "La API Key de Firebase no es válida."
+                    : error.code === "auth/network-request-failed"
+                      ? "No hay conexión con Firebase. Revisa internet y la configuración."
+                      : error.code === "auth/user-disabled"
+                        ? "Esta cuenta fue deshabilitada en Firebase."
+                        : "Firebase rechazó la cuenta (" + (error.code || "sin código") + "). Revisa Authentication y la configuración.";
           showToast(message, true);
         });
         return;
