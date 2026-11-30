@@ -132,6 +132,17 @@
     .icon-button { width: 30px; height: 30px; border: 0; border-radius: 7px; color: var(--muted); background: #f4f6f4; font-size: 16px; }
     .toast { position: fixed; right: 22px; bottom: 22px; z-index: 9; max-width: min(390px, calc(100% - 44px)); padding: 12px 15px; border-radius: 9px; color: white; background: #24352b; box-shadow: var(--shadow); font-size: 12px; }
     .toast.error { background: #9e3934; }
+    .sync-status { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); background: white; font-size: 11px; font-weight: 700; }
+    .sync-status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #aab4ae; }
+    .sync-status.connected { color: var(--green-dark); border-color: #cce2d4; background: #f7fbf8; }
+    .sync-status.connected::before { background: #38a169; }
+    .sync-status.offline { color: var(--amber); border-color: #eadfc7; background: #fffaf0; }
+    .sync-status.offline::before { background: #d69e2e; }
+    .sync-status.error { color: var(--red); border-color: #eccbca; background: #fff8f7; }
+    .sync-status.error::before { background: #c53030; }
+    .cloud-grid { display: grid; gap: 10px; }
+    .cloud-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+    .cloud-actions .button { width: 100%; }
     .mobile-nav { display: none; }
     @media (max-width: 1050px) {
       .sidebar { width: 205px; }
@@ -199,6 +210,7 @@
         <h1 class="page-title" id="pageTitle">Resumen</h1>
         <div class="top-actions">
           <div class="clock"><strong id="clockTime"></strong><span id="clockDate"></span></div>
+          <button type="button" class="sync-status" id="syncStatus" data-action="cloud-settings">Sin conexión</button>
           <select class="currency-select" id="displayCurrency" aria-label="Moneda para mostrar precios">
             <option value="NIO">C$ Córdobas</option><option value="USD">$ Dólares</option>
           </select>
@@ -210,10 +222,13 @@
   </div>
   <dialog id="productDialog"><div class="dialog-content" id="productDialogContent"></div></dialog>
   <dialog id="stockDialog"><div class="dialog-content" id="stockDialogContent"></div></dialog>
+  <dialog id="cloudDialog"><div class="dialog-content" id="cloudDialogContent"></div></dialog>
   <div id="toast" class="toast" hidden></div>
   <script>
     "use strict";
     const STORAGE_KEY = "cuenta-clara-store-v1";
+    const CLOUD_KEY = "cuenta-clara-cloud-v1";
+    const FIREBASE_SDK_VERSION = "10.14.1";
     const navItems = [
       { id: "home", label: "Resumen", icon: "⌂" },
       { id: "sale", label: "Nueva venta", icon: "＋" },
@@ -222,13 +237,25 @@
       { id: "reports", label: "Reportes", icon: "▤" }
     ];
     const titles = { home: "Resumen", sale: "Nueva venta", inventory: "Inventario", purchases: "Compras", reports: "Reportes" };
-    const blankState = { version: 1, exchangeRate: 36.6, lowStockAt: 5, products: [], sales: [], purchases: [] };
+    const blankState = { version: 1, exchangeRate: 36.6, lowStockAt: 5, products: [], sales: [], purchases: [], updatedAt: null };
     let state = loadState();
     let view = "home";
     let cart = [];
     let inventoryQuery = "";
     let reportDate = localDateKey(new Date());
     let toastTimer;
+    let cloudConfig = loadCloudConfig() || {
+      apiKey: "AIzaSyDrSSGFAuJbkTRiqr1ZLFmbC0XhIw9AaGo",
+      authDomain: "pulperia-c790c.firebaseapp.com",
+      databaseURL: "https://pulperia-c790c-default-rtdb.firebaseio.com",
+      projectId: "pulperia-c790c",
+      workspace: "DM123"
+    };
+    let firebaseApp = null;
+    let firebaseAuth = null;
+    let firebaseDatabase = null;
+    let cloudWorkspaceRef = null;
+    let cloudInitialized = false;
 
     function loadState() {
       try {
@@ -245,9 +272,124 @@
       }
     }
 
+    function loadCloudConfig() {
+      try {
+        return JSON.parse(localStorage.getItem(CLOUD_KEY) || "null") || null;
+      } catch (error) {
+        return null;
+      }
+    }
+
+    function setSyncStatus(label, mode) {
+      const button = document.getElementById("syncStatus");
+      if (!button) return;
+      button.textContent = label;
+      button.className = "sync-status" + (mode ? " " + mode : "");
+    }
+
+    function validCloudConfig(config) {
+      return Boolean(config && config.apiKey && config.authDomain && config.databaseURL && config.projectId);
+    }
+
+    function normalizeWorkspace(value) {
+      return String(value || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "-").replace(/-{2,}/g, "-").replace(/^-|-$/g, "");
+    }
+    function workspaceKey() {
+      return normalizeWorkspace(cloudConfig && cloudConfig.workspace);
+    }
+
+    function loadFirebaseScripts() {
+      if (window.firebase) return Promise.resolve();
+      const scripts = [
+        "https://www.gstatic.com/firebasejs/" + FIREBASE_SDK_VERSION + "/firebase-app-compat.js",
+        "https://www.gstatic.com/firebasejs/" + FIREBASE_SDK_VERSION + "/firebase-auth-compat.js",
+        "https://www.gstatic.com/firebasejs/" + FIREBASE_SDK_VERSION + "/firebase-database-compat.js"
+      ];
+      return scripts.reduce((promise, src) => promise.then(() => new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = src;
+        script.onload = resolve;
+        script.onerror = () => reject(new Error("No se pudo cargar Firebase."));
+        document.head.appendChild(script);
+      })), Promise.resolve());
+    }
+
+    async function initializeCloud() {
+      if (!validCloudConfig(cloudConfig)) {
+        setSyncStatus("Sin conexión", "");
+        return;
+      }
+      try {
+        setSyncStatus("Conectando...", "offline");
+        await loadFirebaseScripts();
+        if (!cloudInitialized) {
+          firebaseApp = firebase.initializeApp({
+            apiKey: cloudConfig.apiKey,
+            authDomain: cloudConfig.authDomain,
+            databaseURL: cloudConfig.databaseURL,
+            projectId: cloudConfig.projectId
+          }, "cuenta-clara-" + Date.now());
+          firebaseAuth = firebase.auth(firebaseApp);
+          firebaseDatabase = firebase.database(firebaseApp);
+          cloudInitialized = true;
+          firebaseAuth.onAuthStateChanged(user => {
+            if (user) {
+              subscribeToCloud();
+              setSyncStatus("Sin sincronizar", "offline");
+            } else {
+              if (cloudWorkspaceRef) cloudWorkspaceRef.off();
+              cloudWorkspaceRef = null;
+              setSyncStatus("Inicia sesión", "offline");
+            }
+          });
+        } else {
+          if (firebaseAuth.currentUser) subscribeToCloud();
+          else setSyncStatus("Inicia sesión", "offline");
+        }
+      } catch (error) {
+        console.error(error);
+        setSyncStatus("Error de nube", "error");
+      }
+    }
+
+    function subscribeToCloud() {
+      const workspace = workspaceKey();
+      if (!firebaseDatabase || !workspace) {
+        setSyncStatus("Configura empresa", "offline");
+        return;
+      }
+      if (cloudWorkspaceRef) cloudWorkspaceRef.off();
+      cloudWorkspaceRef = firebaseDatabase.ref("cuenta-clara-workspaces/" + workspace + "/state");
+      cloudWorkspaceRef.on("value", snapshot => {
+        const remote = snapshot.val();
+        if (!remote) return;
+        if (!Array.isArray(remote.products) || !Array.isArray(remote.sales) || !Array.isArray(remote.purchases)) return;
+        if (remote.updatedAt === state.updatedAt) return;
+        state = { ...blankState, ...remote };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        render();
+        setSyncStatus("Datos sincronizados", "connected");
+      });
+      setSyncStatus("Datos sincronizados", "connected");
+    }
+
+    async function pushCloudState() {
+      if (!firebaseAuth || !firebaseAuth.currentUser || !firebaseDatabase || !workspaceKey()) return;
+      try {
+        await firebaseDatabase.ref("cuenta-clara-workspaces/" + workspaceKey() + "/state").set(state);
+        setSyncStatus("Datos sincronizados", "connected");
+      } catch (error) {
+        console.error("No se pudo sincronizar.", error);
+        setSyncStatus("Error al guardar", "error");
+        showToast("Los datos están guardados en este teléfono, pero no se pudieron enviar a la nube.", true);
+      }
+    }
+
     function saveState() {
       try {
+        state.updatedAt = new Date().toISOString();
         localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        pushCloudState();
         return true;
       } catch (error) {
         console.error("No se pudieron guardar los datos.", error);
@@ -391,6 +533,24 @@
       const rows = sales.length ? sales.map(sale => '<tr><td>' + safe(sale.time) + '</td><td>' + safe(sale.items.map(item => item.name + " × " + item.quantity).join(", ")) + '</td><td>' + money(sale.total, currency) + '</td><td>' + money(sale.profit, currency) + '</td><td>' + money(sale.received, currency) + '</td><td>' + money(sale.change, currency) + '</td><td>' + safe(sale.paymentMethod) + '</td></tr>').join("") : '<tr><td colspan="7" class="empty">No hay ventas en esta fecha.</td></tr>';
       return '<div class="welcome"><div><h2>¿Cómo fue el día?</h2><p>Revisa ventas y ganancia por fecha.</p></div></div><section class="panel" style="margin-bottom:15px"><div class="field" style="max-width:230px"><label for="reportDate">Fecha del reporte</label><input id="reportDate" type="date" value="' + safe(reportDate) + '"></div></section><section class="report-summary">' + statCard("Total vendido", money(totals.sold, currency), totals.salesCount + " ventas", "↗") + statCard("Ganancia estimada", money(totals.profit, currency), "Ingresos menos costo de artículos", "◈") + statCard("Unidades vendidas", String(totals.units), "Artículos individuales", "▦") + '</section><section class="panel"><div class="panel-heading"><h3>Detalle de ventas</h3><span>' + new Intl.DateTimeFormat("es-NI", { dateStyle: "long", timeZone: "UTC" }).format(new Date(reportDate + "T12:00:00Z")) + '</span></div><div class="table-wrap"><table><thead><tr><th>Hora</th><th>Productos vendidos</th><th>Total</th><th>Ganancia</th><th>Recibido</th><th>Vuelto</th><th>Pago</th></tr></thead><tbody>' + rows + '</tbody></table></div></section>';
     }
+    function openCloudDialog() {
+      const config = cloudConfig || {};
+      const userEmail = firebaseAuth && firebaseAuth.currentUser ? firebaseAuth.currentUser.email : "";
+      document.getElementById("cloudDialogContent").innerHTML =
+        '<div class="dialog-title"><h3>Sincronización entre teléfonos</h3><button type="button" class="icon-button" data-close-dialog="cloudDialog" aria-label="Cerrar">×</button></div>' +
+        '<form id="cloudConfigForm"><div class="cloud-grid">' +
+        '<div class="field"><label for="cloudApiKey">Firebase API Key</label><input id="cloudApiKey" name="apiKey" required value="' + safe(config.apiKey || "") + '" autocomplete="off"></div>' +
+        '<div class="field"><label for="cloudAuthDomain">Auth domain</label><input id="cloudAuthDomain" name="authDomain" required value="' + safe(config.authDomain || "") + '" placeholder="empresa.firebaseapp.com"></div>' +
+        '<div class="field"><label for="cloudDatabaseUrl">Database URL</label><input id="cloudDatabaseUrl" name="databaseURL" required value="' + safe(config.databaseURL || "") + '" placeholder="https://empresa-default-rtdb.firebaseio.com"></div>' +
+        '<div class="field"><label for="cloudProjectId">Project ID</label><input id="cloudProjectId" name="projectId" required value="' + safe(config.projectId || "") + '" placeholder="empresa"></div>' +
+        '<div class="field"><label for="cloudWorkspace">Código de la empresa</label><input id="cloudWorkspace" name="workspace" required maxlength="40" value="' + safe(config.workspace || "") + '" placeholder="Ej.: DUCLIS-01"><small>Usen exactamente el mismo código en ambos teléfonos.</small></div>' +
+        '</div><div class="form-actions"><button type="submit" class="button primary">Guardar configuración</button></div></form>' +
+        '<hr style="border:0;border-top:1px solid var(--line);margin:17px 0">' +
+        (userEmail
+          ? '<div class="notice">Sesión activa: <strong>' + safe(userEmail) + '</strong></div><div class="cloud-actions"><button type="button" class="button" data-cloud-action="upload">Subir datos locales</button><button type="button" class="button" data-cloud-action="download">Descargar datos de nube</button></div><div style="margin-top:8px"><button type="button" class="button ghost-danger" style="width:100%" data-cloud-action="logout">Cerrar sesión</button></div>'
+          : '<form id="cloudAuthForm"><div class="cloud-grid"><div class="field"><label for="cloudEmail">Correo</label><input id="cloudEmail" name="email" type="email" required autocomplete="username"></div><div class="field"><label for="cloudPassword">Contraseña</label><input id="cloudPassword" name="password" type="password" minlength="6" required autocomplete="current-password"></div></div><div class="cloud-actions"><button type="submit" class="button primary" name="mode" value="login">Iniciar sesión</button><button type="submit" class="button" name="mode" value="create">Crear cuenta</button></div></form>');
+      document.getElementById("cloudDialog").showModal();
+    }
     function openProductDialog(product) {
       const editing = Boolean(product);
       const currency = currentCurrency();
@@ -457,6 +617,37 @@
     document.addEventListener("click", event => {
       const target = event.target.closest("button");
       if (!target) return;
+      if (target.dataset.action === "cloud-settings") return openCloudDialog();
+      if (target.dataset.cloudAction === "logout") {
+        if (firebaseAuth) firebaseAuth.signOut().then(() => {
+          setSyncStatus("Inicia sesión", "offline");
+          openCloudDialog();
+          showToast("Sesión cerrada.");
+        });
+        return;
+      }
+      if (target.dataset.cloudAction === "upload") {
+        if (!firebaseAuth || !firebaseAuth.currentUser) return showToast("Primero inicia sesión.", true);
+        pushCloudState();
+        showToast("Datos locales enviados a la nube.");
+        return;
+      }
+      if (target.dataset.cloudAction === "download") {
+        if (!firebaseDatabase || !firebaseAuth || !firebaseAuth.currentUser) return showToast("Primero inicia sesión.", true);
+        firebaseDatabase.ref("cuenta-clara-workspaces/" + workspaceKey() + "/state").once("value").then(snapshot => {
+          const remote = snapshot.val();
+          if (!remote) return showToast("No hay datos guardados en la nube para este código.", true);
+          state = { ...blankState, ...remote };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+          render();
+          setSyncStatus("Datos sincronizados", "connected");
+          showToast("Datos descargados y actualizados.");
+        }).catch(error => {
+          console.error(error);
+          showToast("No se pudieron descargar los datos.", true);
+        });
+        return;
+      }
       if (target.dataset.view) return setView(target.dataset.view);
       if (target.dataset.closeDialog) return closeDialog(target.dataset.closeDialog);
       if (target.dataset.edit) {
@@ -532,6 +723,63 @@
     });
 
     document.addEventListener("submit", event => {
+      if (event.target.getAttribute("id") === "cloudConfigForm") {
+        event.preventDefault();
+        const form = new FormData(event.target);
+        const config = {
+          apiKey: String(form.get("apiKey")).trim(),
+          authDomain: String(form.get("authDomain")).trim(),
+          databaseURL: String(form.get("databaseURL")).trim().replace(/\/$/, ""),
+          projectId: String(form.get("projectId")).trim(),
+          workspace: String(form.get("workspace")).trim()
+        };
+        if (!config.apiKey || !config.authDomain || !config.databaseURL || !config.projectId || !normalizeWorkspace(config.workspace)) {
+          return showToast("Completa todos los datos de Firebase y el código de la empresa.", true);
+        }
+        cloudConfig = config;
+        localStorage.setItem(CLOUD_KEY, JSON.stringify(cloudConfig));
+        cloudInitialized = false;
+        firebaseApp = null;
+        if (firebaseAuth) firebaseAuth = null;
+        firebaseDatabase = null;
+        if (cloudWorkspaceRef) cloudWorkspaceRef.off();
+        cloudWorkspaceRef = null;
+        initializeCloud();
+        openCloudDialog();
+        showToast("Configuración guardada.");
+        return;
+      }
+      if (event.target.getAttribute("id") === "cloudAuthForm") {
+        event.preventDefault();
+        if (!validCloudConfig(cloudConfig)) return showToast("Primero guarda la configuración de Firebase.", true);
+        if (!firebaseAuth) {
+          initializeCloud().then(() => openCloudDialog());
+          return showToast("Carga la configuración y vuelve a intentar.", true);
+        }
+        const form = new FormData(event.target);
+        const email = String(form.get("email")).trim();
+        const password = String(form.get("password"));
+        const mode = event.submitter ? event.submitter.value : "login";
+        const operation = mode === "create"
+          ? firebaseAuth.createUserWithEmailAndPassword(email, password)
+          : firebaseAuth.signInWithEmailAndPassword(email, password);
+        operation.then(() => {
+          subscribeToCloud();
+          openCloudDialog();
+          showToast(mode === "create" ? "Cuenta creada e sesión iniciada." : "Sesión iniciada.");
+        }).catch(error => {
+          console.error(error);
+          const message = error.code === "auth/email-already-in-use"
+            ? "Ese correo ya tiene una cuenta."
+            : error.code === "auth/wrong-password" || error.code === "auth/invalid-credential"
+              ? "Correo o contraseña incorrectos."
+              : error.code === "auth/weak-password"
+                ? "La contraseña debe tener al menos 6 caracteres."
+                : "No se pudo iniciar sesión. Revisa el correo y la configuración.";
+          showToast(message, true);
+        });
+        return;
+      }
       if (event.target.getAttribute("id") === "productForm") {
         event.preventDefault();
         const form = new FormData(event.target);
@@ -628,6 +876,7 @@
     }
     updateClock();
     setInterval(updateClock, 1000);
+    initializeCloud();
     render();
   </script>
 </body>
