@@ -142,6 +142,7 @@
     .sync-status.error::before { background: #c53030; }
     .cloud-grid { display: grid; gap: 10px; }
     .cloud-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+    .cloud-actions.single { grid-template-columns: 1fr; }
     .cloud-actions .button { width: 100%; }
     .mobile-nav { display: none; }
     @media (max-width: 1050px) {
@@ -256,6 +257,8 @@
     let firebaseDatabase = null;
     let cloudWorkspaceRef = null;
     let cloudInitialized = false;
+    let cloudPushQueue = Promise.resolve();
+    let lowStockOnly = false;
 
     function loadState() {
       try {
@@ -362,9 +365,18 @@
       cloudWorkspaceRef = firebaseDatabase.ref("cuenta-clara-workspaces/" + workspace + "/state");
       cloudWorkspaceRef.on("value", snapshot => {
         const remote = snapshot.val();
-        if (!remote) return;
+        if (!remote) {
+          if (state.updatedAt || state.products.length || state.sales.length || state.purchases.length) pushCloudState();
+          return;
+        }
         if (!Array.isArray(remote.products) || !Array.isArray(remote.sales) || !Array.isArray(remote.purchases)) return;
         if (remote.updatedAt === state.updatedAt) return;
+        const localUpdatedAt = Date.parse(state.updatedAt || "") || 0;
+        const remoteUpdatedAt = Date.parse(remote.updatedAt || "") || 0;
+        if (localUpdatedAt > remoteUpdatedAt) {
+          pushCloudState();
+          return;
+        }
         state = { ...blankState, ...remote };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
         render();
@@ -375,14 +387,27 @@
 
     async function pushCloudState() {
       if (!firebaseAuth || !firebaseAuth.currentUser || !firebaseDatabase || !workspaceKey()) return;
+      let snapshot;
+      let reference;
       try {
-        await firebaseDatabase.ref("cuenta-clara-workspaces/" + workspaceKey() + "/state").set(state);
-        setSyncStatus("Datos sincronizados", "connected");
+        snapshot = JSON.parse(JSON.stringify(state));
+        reference = firebaseDatabase.ref("cuenta-clara-workspaces/" + workspaceKey() + "/state");
       } catch (error) {
+        console.error("No se pudo preparar la sincronización.", error);
+        setSyncStatus("Error al guardar", "error");
+        showToast("Los datos están guardados en este teléfono, pero no se pudieron preparar para la nube.", true);
+        return;
+      }
+      setSyncStatus("Sincronizando...", "offline");
+      const upload = cloudPushQueue.then(() => reference.set(snapshot));
+      cloudPushQueue = upload.then(() => {
+        if (state.updatedAt === snapshot.updatedAt) setSyncStatus("Datos sincronizados", "connected");
+      }).catch(error => {
         console.error("No se pudo sincronizar.", error);
         setSyncStatus("Error al guardar", "error");
         showToast("Los datos están guardados en este teléfono, pero no se pudieron enviar a la nube.", true);
-      }
+      });
+      return cloudPushQueue;
     }
 
     function saveState() {
@@ -484,7 +509,7 @@
         statCard("Ganancia de hoy", money(totals.profit, currency), "Después del costo de los productos", "◈") +
         statCard("Artículos en inventario", state.products.reduce((sum, item) => sum + item.stock, 0).toLocaleString("es-NI"), state.products.length + " productos diferentes", "▦") +
         statCard("Por reponer", String(alerts.length), alerts.length ? "Productos en el mínimo o agotados" : "Todo está en buen nivel", "⚑") +
-        '</section><div class="dashboard-grid"><section class="panel"><div class="panel-heading"><h3>Ventas recientes</h3><span>Las últimas 5</span></div><div class="table-wrap"><table><thead><tr><th>Hora</th><th>Productos</th><th>Unidades</th><th>Total</th></tr></thead><tbody>' + productRows + '</tbody></table></div></section><section class="panel"><div class="panel-heading"><h3>Hay que reponer</h3><span>' + alerts.length + ' productos</span></div><div class="alert-list">' + alertRows + '</div></section></div>';
+        '</section><div class="dashboard-grid"><section class="panel"><div class="panel-heading"><h3>Ventas recientes</h3><span>Las últimas 5</span></div><div class="table-wrap"><table><thead><tr><th>Hora</th><th>Productos</th><th>Unidades</th><th>Total</th></tr></thead><tbody>' + productRows + '</tbody></table></div></section><section class="panel"><div class="panel-heading"><h3>Hay que reponer</h3><button type="button" class="button small" data-action="low-stock">Ver productos</button></div><div class="alert-list">' + alertRows + '</div></section></div>';
     }
     function statCard(label, value, note, icon) {
       return '<article class="stat-card"><div class="stat-top"><span>' + label + '</span><span class="stat-icon">' + icon + '</span></div><div class="stat-value">' + value + '</div><div class="stat-note">' + note + '</div></article>';
@@ -492,10 +517,13 @@
     function renderInventory() {
       const currency = currentCurrency();
       const query = inventoryQuery.toLocaleLowerCase("es");
-      const products = state.products.filter(product => (product.name + " " + product.sku).toLocaleLowerCase("es").includes(query));
+      const products = state.products.filter(product =>
+        (!lowStockOnly || product.stock <= Number(state.lowStockAt)) &&
+        (product.name + " " + product.sku).toLocaleLowerCase("es").includes(query)
+      );
       const rows = products.length ? products.map(product => '<tr><td class="product-cell"><strong>' + safe(product.name) + '</strong><span>' + (product.sku ? "Código: " + safe(product.sku) : "Sin código") + '</span></td><td><strong>' + product.stock + '</strong> uds.</td><td>' + money(product.price, currency) + '</td><td>' + money(product.cost, currency) + '</td><td>' + stockBadge(product) + '</td><td><button type="button" class="button small" data-stock="' + safe(product.id) + '">＋ Stock</button> <button type="button" class="button small" data-edit="' + safe(product.id) + '">Editar</button></td></tr>').join("") : '<tr><td colspan="6" class="empty">' + (state.products.length ? "No encontramos productos con esa búsqueda." : "Aún no tienes productos. Agrega el primero para comenzar.") + '</td></tr>';
       return '<div class="welcome"><div><h2>Tu inventario</h2><p>Consulta existencias, costos y precios de venta.</p></div><button type="button" class="button primary" data-action="new-product">＋ Nuevo producto</button></div>' +
-        '<section class="panel"><div class="section-toolbar"><input class="search" id="inventorySearch" type="search" placeholder="Buscar por producto o código…" value="' + safe(inventoryQuery) + '" aria-label="Buscar producto"><span class="badge">' + state.products.length + ' productos</span></div><div class="table-wrap"><table><thead><tr><th>Producto</th><th>Existencias</th><th>Precio venta</th><th>Costo unidad</th><th>Estado</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table></div></section>' +
+        '<section class="panel"><div class="section-toolbar"><input class="search" id="inventorySearch" type="search" placeholder="Buscar por producto o código…" value="' + safe(inventoryQuery) + '" aria-label="Buscar producto"><div class="toolbar-actions">' + (lowStockOnly ? '<button type="button" class="button small" data-action="all-products">Ver todos</button>' : '') + '<span class="badge">' + (lowStockOnly ? products.length + ' por reponer' : state.products.length + ' productos') + '</span></div></div><div class="table-wrap"><table><thead><tr><th>Producto</th><th>Existencias</th><th>Precio venta</th><th>Costo unidad</th><th>Estado</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table></div></section>' +
         '<p class="stat-note" style="margin:12px 2px">Alerta de pocas existencias: ' + safe(state.lowStockAt) + ' unidades o menos. <button class="button small" type="button" data-action="settings">Cambiar ajuste</button></p>';
     }
     function renderSale() {
@@ -504,7 +532,7 @@
       const queryInput = '<div class="field full"><label for="saleSearch">Encuentra un producto para agregar</label><input id="saleSearch" class="search" type="search" placeholder="Escribe el nombre o código…"></div>';
       const productButtons = available.length ? available.map(product => '<button type="button" class="sale-product" data-add-cart="' + safe(product.id) + '"><strong>' + safe(product.name) + '</strong><span>' + product.stock + ' disponibles' + (product.sku ? " · " + safe(product.sku) : "") + '</span><b>' + money(product.price, currency) + '</b></button>').join("") : '<div class="empty">No hay productos con existencias. Registra un producto o una compra.</div>';
       return '<div class="welcome"><div><h2>Una venta, sin complicaciones.</h2><p>Agrega los productos y cobra. El inventario se actualiza al confirmar.</p></div></div><div class="notice">Los precios se muestran en ' + (currency === "USD" ? "dólares" : "córdobas") + '. Tasa configurada: 1 USD = C$' + Number(state.exchangeRate).toFixed(4) + '.</div>' +
-        '<div class="sale-layout"><section class="panel"><div class="panel-heading"><h3>Productos disponibles</h3><span>' + available.length + ' productos</span></div>' + queryInput + '<div style="height:12px"></div><div class="sale-products" id="saleProducts">' + productButtons + '</div></section><section class="panel"><div class="panel-heading"><h3>Detalle de venta</h3><span>' + new Intl.DateTimeFormat("es-NI", { hour: "2-digit", minute: "2-digit" }).format(new Date()) + '</span></div><div id="cartContents">' + renderCart(currency) + '</div></section></div>';
+        '<div class="sale-layout"><section class="panel"><div class="panel-heading"><h3>Productos disponibles</h3><span>' + available.length + ' productos</span></div>' + queryInput + '<div style="height:12px"></div><div class="sale-products" id="saleProducts">' + productButtons + '</div></section><section class="panel"><div class="panel-heading"><h3 id="saleDetailHeading" tabindex="-1">Detalle de venta</h3><span>' + new Intl.DateTimeFormat("es-NI", { hour: "2-digit", minute: "2-digit" }).format(new Date()) + '</span></div><div id="cartContents">' + renderCart(currency) + '</div></section></div>';
     }
     function renderCart(currency) {
       const selected = cart.map(item => {
@@ -547,7 +575,7 @@
         '</div><div class="form-actions"><button type="submit" class="button primary">Guardar configuración</button></div></form>' +
         '<hr style="border:0;border-top:1px solid var(--line);margin:17px 0">' +
         (userEmail
-          ? '<div class="notice">Sesión activa: <strong>' + safe(userEmail) + '</strong></div><div class="cloud-actions"><button type="button" class="button" data-cloud-action="upload">Subir datos locales</button><button type="button" class="button" data-cloud-action="download">Descargar datos de nube</button></div><div style="margin-top:8px"><button type="button" class="button ghost-danger" style="width:100%" data-cloud-action="logout">Cerrar sesión</button></div>'
+          ? '<div class="notice">Sesión activa: <strong>' + safe(userEmail) + '</strong><br>Los cambios se sincronizan automáticamente al guardar ventas, productos y existencias.</div><div class="cloud-actions single"><button type="button" class="button" data-cloud-action="download">Descargar datos de nube</button></div><div style="margin-top:8px"><button type="button" class="button ghost-danger" style="width:100%" data-cloud-action="logout">Cerrar sesión</button></div>'
           : '<form id="cloudAuthForm"><div class="cloud-grid"><div class="field"><label for="cloudEmail">Correo</label><input id="cloudEmail" name="email" type="email" required autocomplete="username"></div><div class="field"><label for="cloudPassword">Contraseña</label><input id="cloudPassword" name="password" type="password" minlength="6" required autocomplete="current-password"></div></div><div class="cloud-actions"><button type="submit" class="button primary" name="mode" value="login">Iniciar sesión</button><button type="submit" class="button" name="mode" value="create">Crear cuenta</button></div></form>');
       document.getElementById("cloudDialog").showModal();
     }
@@ -610,8 +638,11 @@
       else if (line) line.quantity = next;
       else cart.push({ productId, quantity: 1 });
       render();
-      const search = document.getElementById("saleSearch");
-      if (search) search.focus();
+      const detail = document.getElementById("saleDetailHeading");
+      if (detail) {
+        detail.focus();
+        detail.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
     }
 
     document.addEventListener("click", event => {
@@ -624,12 +655,6 @@
           openCloudDialog();
           showToast("Sesión cerrada.");
         });
-        return;
-      }
-      if (target.dataset.cloudAction === "upload") {
-        if (!firebaseAuth || !firebaseAuth.currentUser) return showToast("Primero inicia sesión.", true);
-        pushCloudState();
-        showToast("Datos locales enviados a la nube.");
         return;
       }
       if (target.dataset.cloudAction === "download") {
@@ -649,6 +674,15 @@
         return;
       }
       if (target.dataset.view) return setView(target.dataset.view);
+      if (target.dataset.action === "low-stock") {
+        lowStockOnly = true;
+        setView("inventory");
+        return;
+      }
+      if (target.dataset.action === "all-products") {
+        lowStockOnly = false;
+        return render();
+      }
       if (target.dataset.closeDialog) return closeDialog(target.dataset.closeDialog);
       if (target.dataset.edit) {
         const product = state.products.find(item => item.id === target.dataset.edit);
