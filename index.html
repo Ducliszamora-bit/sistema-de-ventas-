@@ -253,7 +253,8 @@
       </form>
       <p class="auth-message" id="authMessage" aria-live="polite">Conectando...</p>
       <a class="auth-config-link" href="#" data-action="cloud-settings">Configurar conexión</a>
-      <p style="margin:14px 0 0;font-size:10px">El código solo selecciona la empresa; no bloquea por sí solo el acceso. Para proteger los registros, Firebase debe autorizar únicamente a los miembros aprobados.</p>
+      <button type="button" class="button" style="width:100%;margin-top:12px" data-action="download-local-backup">Descargar copia local de datos</button>
+      <p style="margin:14px 0 0;font-size:10px">El código de empresa autoriza el acceso compartido al espacio. Compártelo solo con personas autorizadas; cada una debe crear su propia cuenta.</p>
     </section>
   </main>
   <div class="shell" id="appShell" hidden>
@@ -311,10 +312,10 @@
     let reportDate = localDateKey(new Date());
     let toastTimer;
     let cloudConfig = loadCloudConfig() || {
-      apiKey: "AIzaSyDrSSGFAuJbkTRiqr1ZLFmbC0XhIw9AaGo",
-      authDomain: "pulperia-c790c.firebaseapp.com",
-      databaseURL: "https://pulperia-c790c-default-rtdb.firebaseio.com",
-      projectId: "pulperia-c790c",
+      apiKey: "AIzaSyA0I8ADgtQxww_8BMDvLSjFjCtigyUT1hM",
+      authDomain: "cuenta-clara-erp.firebaseapp.com",
+      databaseURL: "https://cuenta-clara-erp-default-rtdb.firebaseio.com",
+      projectId: "cuenta-clara-erp",
       workspace: ""
     };
     let firebaseApp = null;
@@ -325,6 +326,7 @@
     let cloudPushQueue = Promise.resolve();
     let lowStockOnly = false;
     let currentWorkspace = null;
+    let authGateError = "";
 
     function stateStorageKey(workspace) {
       return STORAGE_KEY + "-" + normalizeWorkspace(workspace);
@@ -423,6 +425,31 @@
       return normalizeWorkspace(cloudConfig && cloudConfig.workspace);
     }
 
+    function authorizeWorkspace(user, workspace) {
+      const memberRef = firebaseDatabase.ref("cuenta-clara-workspaces/" + workspace + "/members/" + user.uid);
+      setSyncStatus("Validando código...", "offline");
+      memberRef.once("value").then(snapshot => {
+        if (snapshot.val() === workspace) return;
+        return memberRef.set(workspace);
+      }).then(() => {
+        authGateError = "";
+        showAuthenticatedApp();
+        subscribeToCloud();
+      }).catch(error => {
+        console.error("No se pudo validar el código de empresa.", error);
+        authGateError = error.code === "PERMISSION_DENIED"
+          ? "Firebase denegó el acceso. En Realtime Database, crea cuenta-clara-workspaces/<CÓDIGO>/accessCode con el mismo código de empresa (en mayúsculas). La app no puede crear este valor porque las reglas lo protegen."
+          : "No se pudo validar el código de empresa. Revisa el código y las reglas de Firebase.";
+        currentWorkspace = null;
+        state = structuredClone(blankState);
+        setSyncStatus("Acceso rechazado", "error");
+        firebaseAuth.signOut().catch(signOutError => {
+          console.error("No se pudo cerrar la sesión después de rechazar el acceso.", signOutError);
+          showAuthGate(authGateError);
+        });
+      });
+    }
+
     function loadFirebaseScripts() {
       if (window.firebase) return Promise.resolve();
       const scripts = [
@@ -449,32 +476,34 @@
         setSyncStatus("Conectando...", "offline");
         await loadFirebaseScripts();
         if (!cloudInitialized) {
+          const appName = "cuenta-clara-" + cloudConfig.projectId;
+          const previousApp = firebase.apps.find(app => app.name === appName);
+          if (previousApp) await previousApp.delete();
           firebaseApp = firebase.initializeApp({
             apiKey: cloudConfig.apiKey,
             authDomain: cloudConfig.authDomain,
             databaseURL: cloudConfig.databaseURL,
             projectId: cloudConfig.projectId
-          }, "cuenta-clara-" + Date.now());
+          }, appName);
           firebaseAuth = firebase.auth(firebaseApp);
           firebaseDatabase = firebase.database(firebaseApp);
           cloudInitialized = true;
           firebaseAuth.onAuthStateChanged(user => {
             if (user) {
+              authGateError = "";
               const workspace = workspaceKey();
               if (!activateWorkspace(workspace)) {
                 showAuthGate("Ingresa el código de la empresa para continuar.");
                 return;
               }
-              showAuthenticatedApp();
-              subscribeToCloud();
-              setSyncStatus("Sin sincronizar", "offline");
+              authorizeWorkspace(user, workspace);
             } else {
               if (cloudWorkspaceRef) cloudWorkspaceRef.off();
               cloudWorkspaceRef = null;
               document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
               currentWorkspace = null;
               state = structuredClone(blankState);
-              showAuthGate("Inicia sesión con tu correo, contraseña y código de empresa.");
+              showAuthGate(authGateError || "Inicia sesión con tu correo, contraseña y código de empresa.");
               setSyncStatus("Inicia sesión", "offline");
             }
           });
@@ -584,6 +613,42 @@
     function validQuantity(value) {
       return Number.isFinite(value) && roundQuantity(value) > 0 && Math.abs(value - roundQuantity(value)) < 0.0000001;
     }
+    function productUnit(product) {
+      return product && ["litro", "libra"].includes(product.unit) ? product.unit : "unidad";
+    }
+    function unitName(unit, quantity) {
+      const selectedUnit = ["litro", "libra"].includes(unit) ? unit : "unidad";
+      if (selectedUnit === "litro") return quantity === 1 ? "litro" : "litros";
+      if (selectedUnit === "libra") return quantity === 1 ? "libra" : "libras";
+      return quantity === 1 ? "unidad" : "unidades";
+    }
+    function validQuantityForUnit(value, unit) {
+      return validQuantity(value) && (unit !== "unidad" || Number.isInteger(roundQuantity(value)));
+    }
+    function validProductQuantity(value, product) {
+      return validQuantityForUnit(value, productUnit(product));
+    }
+    function quantityInputConstraints(unit) {
+      const wholeUnits = unit === "unidad";
+      return 'min="' + (wholeUnits ? "1" : "0.01") + '" step="' + (wholeUnits ? "1" : "0.01") + '" inputmode="' + (wholeUnits ? "numeric" : "decimal") + '"';
+    }
+    function updateQuantityInputConstraints(input, unit, max) {
+      const wholeUnits = unit === "unidad";
+      input.min = wholeUnits ? "1" : "0.01";
+      input.step = wholeUnits ? "1" : "0.01";
+      input.inputMode = wholeUnits ? "numeric" : "decimal";
+      if (max !== undefined) input.max = max;
+    }
+    function itemUnit(item) {
+      if (item && ["unidad", "litro", "libra"].includes(item.unit)) return item.unit;
+      return productUnit(state.products.find(product => product.id === (item && item.productId)));
+    }
+    function quantityWithUnit(quantity, unit) {
+      return formatQuantity(quantity) + " " + unitName(unit, quantity);
+    }
+    function formatSaleItems(items) {
+      return items.map(item => item.name + " × " + quantityWithUnit(item.quantity, itemUnit(item))).join(", ");
+    }
     function currentCurrency() { return document.getElementById("displayCurrency").value; }
     function safe(value) {
       return String(value == null ? "" : value).replace(/[&<>"']/g, character => ({
@@ -603,6 +668,25 @@
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => { toast.hidden = true; }, 3200);
     }
+    function downloadStateBackup(data, workspace) {
+      const backup = {
+        format: "cuenta-clara-backup",
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        workspace,
+        data
+      };
+      const file = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(file);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "cuenta-clara-respaldo-" + workspace + "-" + localDateKey(new Date()) + ".json";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast("Respaldo descargado. Guárdalo en un lugar seguro.");
+    }
     function totalsFor(date) {
       const sales = state.sales.filter(sale => sale.date === date && ["successful", "exchanged"].includes(sale.status || "successful"));
       return {
@@ -616,7 +700,7 @@
       return credit.items.reduce((sum, item) => sum + ((Number(item.unitPrice) || 0) - (Number(item.unitCost) || 0)) * (Number(item.quantity) || 0), 0);
     }
     function creditTotalsFor(date) {
-      const credits = state.credits.filter(credit => credit.date === date);
+      const credits = state.credits.filter(credit => credit.date === date && !["returned", "cancelled"].includes(credit.status));
       return {
         count: credits.length,
         total: credits.reduce((sum, credit) => sum + credit.total, 0),
@@ -676,7 +760,7 @@
         const time = entry.time || new Intl.DateTimeFormat("es-NI", { hour: "2-digit", minute: "2-digit", hour12: true }).format(new Date(entry.timestamp));
         return '<tr><td>' + safe(time) + '</td><td><span class="sale-type ' + (entry.type === "Fiado" ? "credit" : "ordinary") + '">' + entry.type + '</span></td><td>' + safe(entry.items.map(item => item.name).join(", ")) + '</td><td>' + formatQuantity(entry.items.reduce((sum, item) => sum + item.quantity, 0)) + '</td><td><strong>' + money(entry.total, currency) + '</strong></td></tr>';
       }).join("") : '<tr><td colspan="5" class="empty">Todavía no hay compras registradas.</td></tr>';
-      const alertRows = alerts.length ? alerts.slice(0, 6).map(product => '<div class="alert-row"><div><strong>' + safe(product.name) + '</strong><span>' + (product.stock === 0 ? "Necesita reposición" : "El mínimo es " + safe(state.lowStockAt) + " unidades") + '</span></div><span class="badge ' + (product.stock === 0 ? "out" : product.stock <= 3 ? "very-low" : "low") + '">' + formatQuantity(product.stock) + ' uds.</span></div>').join("") : '<div class="empty">Sin alertas. Las existencias están bien.</div>';
+      const alertRows = alerts.length ? alerts.slice(0, 6).map(product => '<div class="alert-row"><div><strong>' + safe(product.name) + '</strong><span>' + (product.stock === 0 ? "Necesita reposición" : "El mínimo es " + safe(state.lowStockAt) + " " + unitName(productUnit(product), state.lowStockAt)) + '</span></div><span class="badge ' + (product.stock === 0 ? "out" : product.stock <= 3 ? "very-low" : "low") + '">' + quantityWithUnit(product.stock, productUnit(product)) + '</span></div>').join("") : '<div class="empty">Sin alertas. Las existencias están bien.</div>';
       return '<div class="welcome"><div><h2>¡Hola! Aquí está tu negocio.</h2><p>Este es el resumen de hoy, ' + new Intl.DateTimeFormat("es-NI", { dateStyle: "long" }).format(now) + '.</p></div><button class="button primary" type="button" data-view="sale">＋ Registrar venta</button></div>' +
         '<section class="cards">' +
         statCard("Ventas de hoy", money(totals.sold, currency), totals.salesCount + " ventas · Fiado: " + money(creditTotals.total, currency), "↗") +
@@ -696,22 +780,22 @@
         (product.name + " " + product.sku).toLocaleLowerCase("es").includes(query)
       );
       const inventoryValue = state.products.reduce((total, product) => total + product.stock * product.cost, 0);
-      const rows = products.length ? products.map(product => '<tr><td class="product-cell"><strong>' + safe(product.name) + '</strong><span>' + (product.sku ? "Código: " + safe(product.sku) : "Sin código") + '</span></td><td><strong>' + formatQuantity(product.stock) + '</strong> uds.</td><td>' + money(product.price, currency) + '</td><td>' + money(product.cost, currency) + '</td><td>' + stockBadge(product) + '</td><td><button type="button" class="button small edit-action" data-edit="' + safe(product.id) + '">Editar</button> <button type="button" class="button small ghost-danger" data-write-off="' + safe(product.id) + '">Dar de baja</button></td></tr>').join("") : '<tr><td colspan="6" class="empty">' + (state.products.length ? "No encontramos productos con esa búsqueda." : "Aún no tienes productos. Agrega el primero para comenzar.") + '</td></tr>';
+      const rows = products.length ? products.map(product => '<tr><td class="product-cell"><strong>' + safe(product.name) + '</strong><span>' + (product.sku ? "Código: " + safe(product.sku) : "Sin código") + '</span></td><td><strong>' + quantityWithUnit(product.stock, productUnit(product)) + '</strong></td><td>' + money(product.price, currency) + '</td><td>' + money(product.cost, currency) + '</td><td>' + stockBadge(product) + '</td><td><button type="button" class="button small edit-action" data-edit="' + safe(product.id) + '">Editar</button> <button type="button" class="button small ghost-danger" data-write-off="' + safe(product.id) + '">Dar de baja</button></td></tr>').join("") : '<tr><td colspan="6" class="empty">' + (state.products.length ? "No encontramos productos con esa búsqueda." : "Aún no tienes productos. Agrega el primero para comenzar.") + '</td></tr>';
       return '<div class="welcome"><div><h2>Tu inventario</h2><p>Consulta existencias, costos y precios de venta.</p></div><button type="button" class="button primary" data-action="new-product">＋ Nuevo producto</button></div>' +
         '<section class="report-summary inventory-summary">' + statCard("Valor total de inventario", money(inventoryValue, currency), "Costo de adquisición de todas las existencias", "▦") + '</section>' +
-        '<section class="panel"><div class="section-toolbar"><input class="search" id="inventorySearch" type="search" placeholder="Buscar por producto o código…" value="' + safe(inventoryQuery) + '" aria-label="Buscar producto"><div class="toolbar-actions">' + (lowStockOnly ? '<button type="button" class="button small" data-action="all-products">Ver todos</button>' : '') + '<span class="badge">' + (lowStockOnly ? products.length + ' por reponer' : state.products.length + ' productos') + '</span></div></div><div class="table-wrap"><table><thead><tr><th>Producto</th><th>Existencias</th><th>Precio venta</th><th>Costo unidad</th><th>Estado</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table></div></section>' +
-        '<p class="stat-note" style="margin:12px 2px">Alerta de pocas existencias: ' + safe(state.lowStockAt) + ' unidades o menos. <button class="button small" type="button" data-action="settings">Cambiar ajuste</button></p>';
+        '<section class="panel"><div class="section-toolbar"><input class="search" id="inventorySearch" type="search" placeholder="Buscar por producto o código…" value="' + safe(inventoryQuery) + '" aria-label="Buscar producto"><div class="toolbar-actions">' + (lowStockOnly ? '<button type="button" class="button small" data-action="all-products">Ver todos</button>' : '') + '<span class="badge">' + (lowStockOnly ? products.length + ' por reponer' : state.products.length + ' productos') + '</span></div></div><div class="table-wrap"><table><thead><tr><th>Producto</th><th>Existencias</th><th>Precio venta</th><th>Costo por medida</th><th>Estado</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table></div></section>' +
+        '<p class="stat-note" style="margin:12px 2px">Alerta de pocas existencias: ' + safe(state.lowStockAt) + ' por medida o menos. <button class="button small" type="button" data-action="settings">Cambiar ajuste</button></p>';
     }
     function renderSale() {
       const currency = currentCurrency();
-      const available = state.products.filter(product => product.stock > 0);
+      const available = state.products.filter(product => product.stock >= (productUnit(product) === "unidad" ? 1 : 0.01));
       const queryInput = '<div class="field full"><label for="saleSearch">Encuentra un producto para agregar</label><input id="saleSearch" class="search" type="search" placeholder="Escribe el nombre o código…"></div>';
-      const productButtons = available.length ? available.map(product => '<button type="button" class="sale-product" data-add-cart="' + safe(product.id) + '"><strong>' + safe(product.name) + '</strong><span>' + formatQuantity(product.stock) + ' disponibles' + (product.sku ? " · " + safe(product.sku) : "") + '</span><b>' + money(product.price, currency) + ' / unidad</b></button>').join("") : '<div class="empty">No hay productos con existencias. Registra un producto o una compra.</div>';
+      const productButtons = available.length ? available.map(product => '<button type="button" class="sale-product" data-add-cart="' + safe(product.id) + '"><strong>' + safe(product.name) + '</strong><span>' + quantityWithUnit(product.stock, productUnit(product)) + ' disponibles' + (product.sku ? " · " + safe(product.sku) : "") + '</span><b>' + money(product.price, currency) + ' / ' + unitName(productUnit(product), 2) + '</b></button>').join("") : '<div class="empty">No hay productos con existencias. Registra un producto o una compra.</div>';
       const customerField = saleMode === "credit" ? '<div class="field" style="margin-bottom:13px"><label for="creditCustomer">Nombre del cliente</label><input id="creditCustomer" maxlength="80" value="' + safe(creditCustomer) + '" placeholder="Nombre del cliente"></div>' : "";
       const modeBanner = saleMode === "credit"
         ? '<div class="sale-mode-banner credit-mode" role="status"><strong>MODO FIADO</strong><span>Esta compra quedará como deuda pendiente del cliente.</span></div>'
         : '<div class="sale-mode-banner" role="status"><strong>VENTA ORDINARIA</strong><span>Esta compra se registrará como pagada.</span></div>';
-      return '<div class="welcome sale-welcome"><div><h2>Nueva venta</h2><p>Elige cómo registrar esta compra.</p></div><div class="sale-mode-toggle"><button type="button" class="button sale-mode ' + (saleMode === "sale" ? "active" : "") + '" aria-pressed="' + (saleMode === "sale") + '" data-action="toggle-sale-mode">Venta normal</button><button type="button" class="button credit ' + (saleMode === "credit" ? "active" : "") + '" aria-pressed="' + (saleMode === "credit") + '" data-action="toggle-credit-mode">Fiado</button></div></div>' + modeBanner + '<div class="notice">Los precios se muestran en ' + (currency === "USD" ? "dólares" : "córdobas") + '. Puedes vender cantidades decimales (por ejemplo, 0.5 o 0.25): el precio y la ganancia se calculan proporcionalmente al precio por unidad. Tasa configurada: 1 USD = C$' + Number(state.exchangeRate).toFixed(4) + '.</div>' +
+      return '<div class="welcome sale-welcome"><div><h2>Nueva venta</h2><p>Elige cómo registrar esta compra.</p></div><div class="sale-mode-toggle"><button type="button" class="button sale-mode ' + (saleMode === "sale" ? "active" : "") + '" aria-pressed="' + (saleMode === "sale") + '" data-action="toggle-sale-mode">Venta normal</button><button type="button" class="button credit ' + (saleMode === "credit" ? "active" : "") + '" aria-pressed="' + (saleMode === "credit") + '" data-action="toggle-credit-mode">Fiado</button></div></div>' + modeBanner + '<div class="notice">Los productos por unidad se venden en cantidades enteras; los productos por litro o libra admiten hasta dos decimales. Los precios se calculan proporcionalmente a la cantidad. Tasa configurada: 1 USD = C$' + Number(state.exchangeRate).toFixed(4) + '.</div>' +
         '<div class="sale-layout"><section class="panel"><div class="panel-heading"><h3>Productos disponibles</h3><span>' + available.length + ' productos</span></div>' + queryInput + '<div style="height:12px"></div><div class="sale-products" id="saleProducts">' + productButtons + '</div></section><section class="panel"><div class="panel-heading"><h3 id="saleDetailHeading" tabindex="-1">' + (saleMode === "credit" ? "Detalle de fiado" : "Detalle de venta") + '</h3><span>' + new Intl.DateTimeFormat("es-NI", { hour: "2-digit", minute: "2-digit" }).format(new Date()) + '</span></div>' + customerField + '<div id="cartContents">' + renderCart(currency) + '</div></section></div>';
     }
     function renderCart(currency) {
@@ -722,18 +806,24 @@
       const subtotal = selected.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
       const profit = selected.reduce((sum, item) => sum + (item.product.price - item.product.cost) * item.quantity, 0);
       if (!selected.length) return '<div class="empty">Agrega productos para comenzar la venta.</div>';
-      const lines = selected.map(item => '<div class="cart-row"><div><div class="cart-name">' + safe(item.product.name) + '</div><div class="cart-detail">' + money(item.product.price, currency) + ' × ' + formatQuantity(item.quantity) + ' = ' + money(item.product.price * item.quantity, currency) + '</div></div><div class="cart-qty"><button type="button" class="qty-btn" data-qty="' + safe(item.productId) + '" data-delta="-1" aria-label="Quitar una unidad">−</button><input class="cart-quantity" type="number" min="0.01" max="' + item.product.stock + '" step="0.01" inputmode="decimal" value="' + item.quantity + '" data-cart-quantity="' + safe(item.productId) + '" aria-label="Cantidad de ' + safe(item.product.name) + '"><button type="button" class="qty-btn" data-qty="' + safe(item.productId) + '" data-delta="1" aria-label="Agregar una unidad">＋</button></div></div>').join("");
+      const lines = selected.map(item => '<div class="cart-row"><div><div class="cart-name">' + safe(item.product.name) + '</div><div class="cart-detail">' + money(item.product.price, currency) + ' / ' + unitName(productUnit(item.product), 2) + ' × ' + formatQuantity(item.quantity) + ' = ' + money(item.product.price * item.quantity, currency) + '</div></div><div class="cart-qty"><button type="button" class="qty-btn" data-qty="' + safe(item.productId) + '" data-delta="-1" aria-label="Quitar ' + unitName(productUnit(item.product), 2) + '">−</button><input class="cart-quantity" type="number" ' + quantityInputConstraints(productUnit(item.product)) + ' max="' + item.product.stock + '" value="' + item.quantity + '" data-cart-quantity="' + safe(item.productId) + '" aria-label="Cantidad de ' + safe(item.product.name) + '"><button type="button" class="qty-btn" data-qty="' + safe(item.productId) + '" data-delta="1" aria-label="Agregar ' + unitName(productUnit(item.product), 2) + '">＋</button></div></div>').join("");
       const paymentFields = saleMode === "sale" ? '<div class="cash-row"><div class="field"><label for="cashReceived">Dinero recibido (' + (currency === "USD" ? "$" : "C$") + ')</label><input id="cashReceived" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00"></div><div class="field"><label for="paymentMethod">Método</label><select id="paymentMethod"><option value="Efectivo">Efectivo</option><option value="Transferencia">Transferencia</option><option value="Tarjeta">Tarjeta</option></select></div></div><div class="change-box"><span>Vuelto</span><strong id="changeAmount">' + money(0, currency) + '</strong></div>' : "";
-      return lines + '<div class="cart-bottom"><div class="total-line"><span>Artículos</span><strong>' + formatQuantity(selected.reduce((sum, item) => sum + item.quantity, 0)) + ' unidades</strong></div><div class="total-line"><span>Ganancia estimada</span><strong>' + money(profit, currency) + '</strong></div><div class="profit-preview">Ganancia estimada calculada con el costo actual de cada producto.</div><div class="total-line grand"><span>' + (saleMode === "credit" ? "Total de la deuda" : "Total a cobrar") + '</span><span>' + money(subtotal, currency) + '</span></div>' + paymentFields + '<button type="button" class="button primary" style="width:100%;margin-top:13px" data-action="complete-sale">✓ Confirmar venta</button></div>';
+      return lines + '<div class="cart-bottom"><div class="total-line"><span>Productos</span><strong>' + selected.length + '</strong></div><div class="total-line"><span>Ganancia estimada</span><strong>' + money(profit, currency) + '</strong></div><div class="profit-preview">Ganancia estimada calculada con el costo actual de cada producto.</div><div class="total-line grand"><span>' + (saleMode === "credit" ? "Total de la deuda" : "Total a cobrar") + '</span><span>' + money(subtotal, currency) + '</span></div>' + paymentFields + '<button type="button" class="button primary" style="width:100%;margin-top:13px" data-action="complete-sale">✓ Confirmar venta</button></div>';
     }
     function renderPurchases() {
       const currency = currentCurrency();
-      const options = state.products.length ? [...state.products].sort((a, b) => a.name.localeCompare(b.name, "es", { sensitivity: "base" })).map(product => '<option value="' + safe(product.id) + '">' + safe(product.name) + ' (' + formatQuantity(product.stock) + ' uds.)</option>').join("") : "";
+      const sortedProducts = [...state.products].sort((a, b) => a.name.localeCompare(b.name, "es", { sensitivity: "base" }));
+      const options = sortedProducts.map(product => '<option value="' + safe(product.id) + '">' + safe(product.name) + ' (' + quantityWithUnit(product.stock, productUnit(product)) + ')</option>').join("");
+      const purchaseQuantityConstraints = quantityInputConstraints(sortedProducts.length ? productUnit(sortedProducts[0]) : "unidad");
       const rows = [...state.purchases].sort((a, b) => b.timestamp.localeCompare(a.timestamp)).slice(0, 30);
-      const tableRows = rows.length ? rows.map(purchase => '<tr><td>' + safe(purchase.date) + '</td><td>' + safe(purchase.supplier || "—") + '</td><td>' + safe(purchase.productName) + '</td><td>' + purchase.quantity + ' uds.</td><td>' + money(purchase.unitCost, currency) + '</td><td>' + money(purchase.unitCost * purchase.quantity, currency) + '</td></tr>').join("") : '<tr><td colspan="6" class="empty">Aquí aparecerá el detalle de tus compras.</td></tr>';
-      return '<div class="welcome"><div><h2>Registrar compra</h2><p>Al guardar una compra, sus unidades se suman al inventario.</p></div></div>' +
+      const tableRows = rows.length ? rows.map(purchase => {
+        const product = state.products.find(item => item.id === purchase.productId);
+        const unit = purchase.unit || productUnit(product);
+        return '<tr><td>' + safe(purchase.date) + '</td><td>' + safe(purchase.supplier || "—") + '</td><td>' + safe(purchase.productName) + '</td><td>' + quantityWithUnit(purchase.quantity, unit) + '</td><td>' + money(purchase.unitCost, currency) + '</td><td>' + money(purchase.unitCost * purchase.quantity, currency) + '</td></tr>';
+      }).join("") : '<tr><td colspan="6" class="empty">Aquí aparecerá el detalle de tus compras.</td></tr>';
+      return '<div class="welcome"><div><h2>Registrar compra</h2><p>Al guardar una compra, la cantidad se suma al inventario.</p></div></div>' +
         (!state.products.length ? '<div class="notice">Primero crea un producto en Inventario. Luego podrás registrar compras y agregar existencias.</div>' : '') +
-        '<section class="panel"><div class="panel-heading"><h3>Detalle de compra</h3><span>Moneda: ' + (currency === "USD" ? "USD" : "NIO") + '</span></div><form id="purchaseForm"><div class="form-grid"><div class="field"><label for="purchaseDate">Fecha de compra</label><input id="purchaseDate" type="date" value="' + localDateKey(new Date()) + '" required></div><div class="field"><label for="purchaseSupplier">Proveedor</label><input id="purchaseSupplier" maxlength="80" required placeholder="Nombre del proveedor"></div><div class="field full"><label for="purchaseProduct">Producto</label><select id="purchaseProduct" required>' + options + '</select></div><div class="field"><label for="purchaseQuantity">Unidades compradas</label><input id="purchaseQuantity" type="number" min="1" step="1" required inputmode="numeric" placeholder="Ej.: 12"></div><div class="field"><label for="purchaseCost">Costo por unidad (' + (currency === "USD" ? "$" : "C$") + ')</label><input id="purchaseCost" type="number" min="0" step="0.01" required inputmode="decimal" placeholder="0.00"></div><div class="field full"><label for="purchaseNote">Nota (opcional)</label><input id="purchaseNote" maxlength="100" placeholder="Factura o detalle"></div></div><div class="form-actions"><button class="button primary" type="submit" ' + (!state.products.length ? "disabled" : "") + '>Guardar compra y actualizar existencias</button></div></form></section><section class="panel" style="margin-top:16px"><div class="panel-heading"><h3>Tasa de cambio</h3><span>Córdobas por dólar</span></div><div class="field" style="max-width:260px"><label for="exchangeRate">1 USD equivale a</label><input id="exchangeRate" type="number" min="0.0001" step="0.0001" value="' + safe(state.exchangeRate) + '"></div><div class="form-actions"><button type="button" class="button" data-action="save-rate">Guardar tasa</button></div></section><section class="panel" style="margin-top:16px"><div class="panel-heading"><h3>Compras recientes</h3><span>Últimos 30 registros</span></div><div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Proveedor</th><th>Producto</th><th>Cantidad</th><th>Costo unidad</th><th>Total compra</th></tr></thead><tbody>' + tableRows + '</tbody></table></div></section>';
+        '<section class="panel"><div class="panel-heading"><h3>Detalle de compra</h3><span>Moneda: ' + (currency === "USD" ? "USD" : "NIO") + '</span></div><form id="purchaseForm"><div class="form-grid"><div class="field"><label for="purchaseDate">Fecha de compra</label><input id="purchaseDate" type="date" value="' + localDateKey(new Date()) + '" required></div><div class="field"><label for="purchaseSupplier">Proveedor</label><input id="purchaseSupplier" maxlength="80" required placeholder="Nombre del proveedor"></div><div class="field full"><label for="purchaseProduct">Producto</label><select id="purchaseProduct" required>' + options + '</select></div><div class="field"><label for="purchaseQuantity">Cantidad comprada</label><input id="purchaseQuantity" type="number" ' + purchaseQuantityConstraints + ' required placeholder="Ej.: 12"><small>Unidad: solo enteros. Litros o libras: hasta 2 decimales.</small></div><div class="field"><label for="purchaseCost">Costo por medida (' + (currency === "USD" ? "$" : "C$") + ')</label><input id="purchaseCost" type="number" min="0" step="0.01" required inputmode="decimal" placeholder="0.00"></div><div class="field full"><label for="purchaseNote">Nota (opcional)</label><input id="purchaseNote" maxlength="100" placeholder="Factura o detalle"></div></div><div class="form-actions"><button class="button primary" type="submit" ' + (!state.products.length ? "disabled" : "") + '>Guardar compra y actualizar existencias</button></div></form></section><section class="panel" style="margin-top:16px"><div class="panel-heading"><h3>Tasa de cambio</h3><span>Córdobas por dólar</span></div><div class="field" style="max-width:260px"><label for="exchangeRate">1 USD equivale a</label><input id="exchangeRate" type="number" min="0.0001" step="0.0001" value="' + safe(state.exchangeRate) + '"></div><div class="form-actions"><button type="button" class="button" data-action="save-rate">Guardar tasa</button></div></section><section class="panel" style="margin-top:16px"><div class="panel-heading"><h3>Compras recientes</h3><span>Últimos 30 registros</span></div><div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Proveedor</th><th>Producto</th><th>Cantidad</th><th>Costo medida</th><th>Total compra</th></tr></thead><tbody>' + tableRows + '</tbody></table></div></section>';
     }
     function saleStatusLabel(status) {
       return ({ successful: "Exitosa", exchanged: "Intercambiada", returned: "Devuelta", cancelled: "Cancelada" })[status || "successful"];
@@ -741,7 +831,7 @@
     function renderSales() {
       const entries = [
         ...state.sales.map(sale => ({ ...sale, entryType: "sale" })),
-        ...state.credits.filter(credit => creditBalance(credit) <= 0.000001).map(credit => ({ ...credit, entryType: "credit" }))
+        ...state.credits.filter(credit => creditBalance(credit) <= 0.000001 && !["returned", "cancelled"].includes(credit.status)).map(credit => ({ ...credit, entryType: "credit" }))
       ].sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""));
       const rows = entries.length ? entries.map(entry => {
         const time = entry.time || new Intl.DateTimeFormat("es-NI", { hour: "2-digit", minute: "2-digit", hour12: true }).format(new Date(entry.timestamp));
@@ -754,7 +844,7 @@
         const action = entry.entryType === "credit"
           ? '<span class="stat-note">—</span>'
           : '<button type="button" class="button small" data-manage-sale="' + safe(entry.id) + '">Editar estado</button>';
-        return '<tr><td>' + safe(entry.date) + ' · ' + safe(time) + '</td><td>' + typeAndCustomer + '</td><td>' + safe(entry.items.map(item => item.name + " × " + formatQuantity(item.quantity)).join(", ")) + '</td><td>' + money(entry.total, currentCurrency()) + '</td><td>' + status + '</td><td>' + action + '</td></tr>';
+        return '<tr><td>' + safe(entry.date) + ' · ' + safe(time) + '</td><td>' + typeAndCustomer + '</td><td>' + safe(formatSaleItems(entry.items)) + '</td><td>' + money(entry.total, currentCurrency()) + '</td><td>' + status + '</td><td>' + action + '</td></tr>';
       }).join("") : '<tr><td colspan="6" class="empty">Aquí aparecerán las ventas y los fiados liquidados.</td></tr>';
       return '<div class="welcome"><div><h2>Historial de ventas</h2><p>Incluye las ventas ordinarias y los fiados cuando quedan pagados.</p></div></div><section class="panel"><div class="table-wrap"><table><thead><tr><th>Fecha y hora</th><th>Tipo / cliente</th><th>Productos vigentes</th><th>Monto registrado</th><th>Estado</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table></div></section>';
     }
@@ -762,8 +852,14 @@
       return String(name || "").trim().toLocaleLowerCase("es");
     }
     function creditBalance(credit) {
+      if (["returned", "cancelled"].includes(credit.status)) return 0;
       const balance = Number(credit.balance);
       return Number.isFinite(balance) && balance >= 0 ? balance : Math.max(0, Number(credit.total) || 0);
+    }
+    function creditStatusLabel(credit) {
+      if (credit.status === "returned") return "Devuelto";
+      if (credit.status === "cancelled") return "Cancelado";
+      return creditBalance(credit) <= 0.000001 ? "Pagado" : "Pendiente";
     }
     function customerCreditBalance(customer) {
       const key = normalizedCustomer(customer);
@@ -773,28 +869,36 @@
     }
     function renderCredits() {
       const currency = currentCurrency();
-      const outstanding = state.credits.reduce((sum, credit) => sum + creditBalance(credit), 0);
+      const activeCredits = state.credits.filter(credit => !["returned", "cancelled"].includes(credit.status));
+      const outstanding = activeCredits.reduce((sum, credit) => sum + creditBalance(credit), 0);
       const customers = new Set(state.credits.filter(credit => creditBalance(credit) > 0.000001 && normalizedCustomer(credit.customer)).map(credit => normalizedCustomer(credit.customer)));
       const credits = [...state.credits].sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""));
       const rows = credits.length ? credits.map(credit => {
         const balance = creditBalance(credit);
+        const closed = ["returned", "cancelled"].includes(credit.status);
+        const time = credit.time || (credit.timestamp ? new Intl.DateTimeFormat("es-NI", { hour: "2-digit", minute: "2-digit", hour12: true }).format(new Date(credit.timestamp)) : "");
         const paymentAction = balance > 0.000001
           ? '<button type="button" class="button small credit" data-pay-credit="' + safe(credit.customer) + '">Pagar</button>'
-          : '<span class="badge">Pagado</span>';
-        return '<tr><td>' + safe(credit.date) + '</td><td>' + safe(credit.customer) + '</td><td>' + safe(credit.items.map(item => item.name + " × " + formatQuantity(item.quantity)).join(", ")) + '</td><td>' + money(credit.total, currency) + '</td><td><strong>' + money(balance, currency) + '</strong></td><td>' + paymentAction + '</td></tr>';
-      }).join("") : '<tr><td colspan="6" class="empty">Aquí aparecerán los fiados registrados desde Nueva venta.</td></tr>';
+          : "";
+        const statusActions = closed
+          ? ""
+          : '<button type="button" class="button small" data-credit-status="returned" data-credit-id="' + safe(credit.id) + '">Devolver</button> <button type="button" class="button small" data-credit-status="cancelled" data-credit-id="' + safe(credit.id) + '">Cancelar</button>';
+        const deleteAction = '<button type="button" class="button small ghost-danger" data-delete-credit="' + safe(credit.id) + '">Eliminar</button>';
+        const statusClass = credit.status === "returned" ? "returned" : credit.status === "cancelled" ? "cancelled" : balance > 0.000001 ? "returned" : "successful";
+        return '<tr><td>' + safe(credit.date) + (time ? ' · ' + safe(time) : "") + '</td><td>' + safe(credit.customer) + '</td><td>' + safe(formatSaleItems(credit.items)) + '</td><td>' + money(credit.total, currency) + '</td><td><strong>' + money(balance, currency) + '</strong></td><td><span class="sale-status ' + statusClass + '">' + creditStatusLabel(credit) + '</span></td><td>' + paymentAction + ' ' + statusActions + ' ' + deleteAction + '</td></tr>';
+      }).join("") : '<tr><td colspan="7" class="empty">Aquí aparecerán los fiados registrados desde Nueva venta.</td></tr>';
       return '<div class="welcome"><div><h2>Control de fiados</h2><p>Consulta compras fiadas, saldos pendientes y pagos.</p></div><button type="button" class="button credit" data-action="open-credit-payment">Pagar deuda</button></div>' +
         '<section class="report-summary inventory-summary">' + statCard("Deuda pendiente", money(outstanding, currency), customers.size + " clientes con saldo", "▣") + '</section>' +
-        '<section class="panel"><div class="panel-heading"><h3>Historial de fiados</h3><span>' + credits.length + ' registros</span></div><div class="table-wrap"><table><thead><tr><th>Fecha de compra</th><th>Cliente</th><th>Artículos</th><th>Total original</th><th>Saldo pendiente</th><th>Acción</th></tr></thead><tbody>' + rows + '</tbody></table></div></section>';
+        '<section class="panel"><div class="panel-heading"><h3>Historial de fiados</h3><span>' + credits.length + ' registros</span></div><div class="table-wrap"><table><thead><tr><th>Fecha de compra</th><th>Cliente</th><th>Artículos</th><th>Total original</th><th>Saldo pendiente</th><th>Estado</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table></div></section>';
     }
     function renderReports() {
       const currency = currentCurrency();
       const totals = totalsFor(reportDate);
       const creditTotals = creditTotalsFor(reportDate);
       const sales = state.sales.filter(sale => sale.date === reportDate && ["successful", "exchanged"].includes(sale.status || "successful")).sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-      const rows = sales.length ? sales.map(sale => '<tr><td>' + safe(sale.time) + '</td><td>' + safe(sale.items.map(item => item.name + " × " + formatQuantity(item.quantity)).join(", ")) + '</td><td>' + money(sale.total, currency) + '</td><td>' + money(sale.profit, currency) + '</td><td>' + money(sale.exchangeDifference || 0, currency) + '</td><td>' + money(sale.received, currency) + '</td><td>' + money(sale.change, currency) + '</td><td>' + safe(sale.paymentMethod) + '</td></tr>').join("") : '<tr><td colspan="8" class="empty">No hay ventas exitosas en esta fecha.</td></tr>';
-      const credits = state.credits.filter(credit => credit.date === reportDate).sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""));
-      const creditRows = credits.length ? credits.map(credit => '<tr><td>' + safe(credit.customer) + '</td><td>' + safe(credit.items.map(item => item.name + " × " + formatQuantity(item.quantity)).join(", ")) + '</td><td>' + money(credit.total, currency) + '</td><td>' + money(creditProfit(credit), currency) + '</td><td>' + money(creditBalance(credit), currency) + '</td><td>' + (creditBalance(credit) <= 0.000001 ? '<span class="sale-status successful">Pagado</span>' : '<span class="sale-status returned">Pendiente</span>') + '</td></tr>').join("") : '<tr><td colspan="6" class="empty">No hay fiados registrados en esta fecha.</td></tr>';
+      const rows = sales.length ? sales.map(sale => '<tr><td>' + safe(sale.time) + '</td><td>' + safe(formatSaleItems(sale.items)) + '</td><td>' + money(sale.total, currency) + '</td><td>' + money(sale.profit, currency) + '</td><td>' + money(sale.exchangeDifference || 0, currency) + '</td><td>' + money(sale.received, currency) + '</td><td>' + money(sale.change, currency) + '</td><td>' + safe(sale.paymentMethod) + '</td></tr>').join("") : '<tr><td colspan="8" class="empty">No hay ventas exitosas en esta fecha.</td></tr>';
+      const credits = state.credits.filter(credit => credit.date === reportDate && !["returned", "cancelled"].includes(credit.status)).sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""));
+      const creditRows = credits.length ? credits.map(credit => '<tr><td>' + safe(credit.customer) + '</td><td>' + safe(formatSaleItems(credit.items)) + '</td><td>' + money(credit.total, currency) + '</td><td>' + money(creditProfit(credit), currency) + '</td><td>' + money(creditBalance(credit), currency) + '</td><td>' + (creditBalance(credit) <= 0.000001 ? '<span class="sale-status successful">Pagado</span>' : '<span class="sale-status returned">Pendiente</span>') + '</td></tr>').join("") : '<tr><td colspan="6" class="empty">No hay fiados registrados en esta fecha.</td></tr>';
       const outstandingForDate = credits.reduce((sum, credit) => sum + creditBalance(credit), 0);
       return '<div class="welcome"><div><h2>¿Cómo fue el día?</h2><p>Revisa ventas y ganancia por fecha.</p></div></div><section class="panel" style="margin-bottom:15px"><div class="field" style="max-width:230px"><label for="reportDate">Fecha del reporte</label><input id="reportDate" type="date" value="' + safe(reportDate) + '"></div></section><section class="report-summary">' + statCard("Total vendido", money(totals.sold, currency), totals.salesCount + " ventas", "↗") + statCard("Ganancia estimada", money(totals.profit, currency), "Ingresos menos costo de artículos", "◈") + statCard("Unidades vendidas", formatQuantity(totals.units), "Artículos individuales", "▦") + '</section><section class="panel" style="margin-bottom:16px"><div class="panel-heading"><h3>Detalle de ventas</h3><span>' + new Intl.DateTimeFormat("es-NI", { dateStyle: "long", timeZone: "UTC" }).format(new Date(reportDate + "T12:00:00Z")) + '</span></div><div class="table-wrap"><table><thead><tr><th>Hora</th><th>Productos vendidos</th><th>Total</th><th>Ganancia</th><th>Diferencia cambio</th><th>Recibido</th><th>Vuelto</th><th>Pago</th></tr></thead><tbody>' + rows + '</tbody></table></div></section><section class="report-summary">' + statCard("Total fiado", money(creditTotals.total, currency), creditTotals.count + " compras fiadas", "▣") + statCard("Ganancia estimada fiada", money(creditTotals.profit, currency), "Utilidad potencial de los artículos", "◈") + statCard("Saldo pendiente de esos fiados", money(outstandingForDate, currency), "Saldo actual de las compras de esta fecha", "◷") + '</section><section class="panel"><div class="panel-heading"><h3>Detalle de fiados</h3><span>Compras fiadas en la fecha seleccionada</span></div><div class="table-wrap"><table><thead><tr><th>Cliente</th><th>Artículos fiados</th><th>Total fiado</th><th>Ganancia estimada</th><th>Saldo actual</th><th>Estado</th></tr></thead><tbody>' + creditRows + '</tbody></table></div></section>';
     }
@@ -811,35 +915,40 @@
         '</div><div class="form-actions"><button type="submit" class="button primary">Guardar configuración</button></div></form>' +
         '<hr style="border:0;border-top:1px solid var(--line);margin:17px 0">' +
         (userEmail
-          ? '<div class="notice">Sesión activa: <strong>' + safe(userEmail) + '</strong><br>Espacio compartido: <strong>' + safe(currentWorkspace || "") + '</strong>. Los cambios se sincronizan automáticamente.</div><div class="cloud-actions single"><button type="button" class="button" data-cloud-action="download">Descargar datos de nube</button></div><div style="margin-top:8px"><button type="button" class="button ghost-danger" style="width:100%" data-cloud-action="logout">Cerrar sesión</button></div>'
+          ? '<div class="notice">Sesión activa: <strong>' + safe(userEmail) + '</strong><br>Espacio compartido: <strong>' + safe(currentWorkspace || "") + '</strong>. Los cambios se sincronizan automáticamente.</div><div style="margin-top:8px"><button type="button" class="button ghost-danger" style="width:100%" data-cloud-action="logout">Cerrar sesión</button></div>'
           : '<div class="notice">Inicia sesión desde la pantalla de acceso con tu correo, contraseña y código de empresa.</div>');
       document.getElementById("cloudDialog").showModal();
     }
     function openProductDialog(product) {
       const editing = Boolean(product);
       const currency = currentCurrency();
+      const unit = productUnit(product);
       document.getElementById("productDialogContent").innerHTML =
         '<div class="dialog-title"><h3>' + (editing ? "Editar producto" : "Agregar producto") + '</h3><button type="button" class="icon-button" data-close-dialog="productDialog" aria-label="Cerrar">×</button></div>' +
         '<form id="productForm"><input type="hidden" name="id" value="' + (editing ? safe(product.id) : "") + '"><div class="form-grid">' +
         '<div class="field full"><label for="productName">Nombre del producto</label><input id="productName" name="name" maxlength="80" required value="' + (editing ? safe(product.name) : "") + '" placeholder="Ej.: Café molido"></div>' +
         '<div class="field"><label for="productSku">Código (opcional)</label><input id="productSku" name="sku" maxlength="40" value="' + (editing ? safe(product.sku) : "") + '" placeholder="Ej.: CAF-01"></div>' +
         '<div class="field"><label>Moneda de precios</label><input value="' + (currency === "USD" ? "Dólares (USD)" : "Córdobas (NIO)") + '" disabled></div>' +
-        '<div class="field"><label for="productCost">Costo por unidad (' + (currency === "USD" ? "$" : "C$") + ')</label><input id="productCost" name="cost" type="number" min="0" step="0.01" inputmode="decimal" required value="' + (editing ? (currency === "USD" ? (product.cost / state.exchangeRate).toFixed(2) : product.cost.toFixed(2)) : "") + '" placeholder="0.00"></div>' +
-        '<div class="field"><label for="productPrice">Precio de venta por unidad (' + (currency === "USD" ? "$" : "C$") + ')</label><input id="productPrice" name="price" type="number" min="0" step="0.01" inputmode="decimal" required value="' + (editing ? (currency === "USD" ? (product.price / state.exchangeRate).toFixed(2) : product.price.toFixed(2)) : "") + '" placeholder="0.00"></div>' +
+        '<div class="field"><label for="productUnit">Unidad de medida</label><select id="productUnit" name="unit"><option value="unidad" ' + (unit === "unidad" ? "selected" : "") + '>Unidad</option><option value="litro" ' + (unit === "litro" ? "selected" : "") + '>Litros</option><option value="libra" ' + (unit === "libra" ? "selected" : "") + '>Libras</option></select></div>' +
+        '<div class="field"><label for="productCost">Costo por <span id="productCostUnit">' + unitName(unit, 1) + '</span> (' + (currency === "USD" ? "$" : "C$") + ')</label><input id="productCost" name="cost" type="number" min="0" step="0.01" inputmode="decimal" required value="' + (editing ? (currency === "USD" ? (product.cost / state.exchangeRate).toFixed(2) : product.cost.toFixed(2)) : "") + '" placeholder="0.00"></div>' +
+        '<div class="field"><label for="productPrice">Precio de venta por <span id="productPriceUnit">' + unitName(unit, 1) + '</span> (' + (currency === "USD" ? "$" : "C$") + ')</label><input id="productPrice" name="price" type="number" min="0" step="0.01" inputmode="decimal" required value="' + (editing ? (currency === "USD" ? (product.price / state.exchangeRate).toFixed(2) : product.price.toFixed(2)) : "") + '" placeholder="0.00"></div>' +
         '<div class="field full"><small>' + (editing ? "El precio de venta debe ser mayor que el costo." : "Las existencias se agregan registrando una compra con proveedor y fecha.") + '</small></div></div>' +
         '<div class="form-actions"><button type="button" class="button" data-close-dialog="productDialog">Cancelar</button><button type="submit" class="button primary">Guardar producto</button></div></form>';
       document.getElementById("productDialog").showModal();
       document.getElementById("productName").focus();
     }
     function openWriteOffDialog(product) {
-      document.getElementById("writeOffDialogContent").innerHTML = '<div class="dialog-title"><h3>Dar de baja existencias</h3><button type="button" class="icon-button" data-close-dialog="writeOffDialog" aria-label="Cerrar">×</button></div><p style="margin-top:-6px;color:var(--muted);font-size:12px">' + safe(product.name) + ' · disponibles ' + formatQuantity(product.stock) + ' unidades</p><form id="writeOffForm"><input type="hidden" name="id" value="' + safe(product.id) + '"><div class="form-grid"><div class="field"><label for="writeOffQuantity">Unidades a dar de baja</label><input id="writeOffQuantity" name="quantity" type="number" min="0.01" max="' + product.stock + '" step="0.01" required ' + (product.stock ? "" : "disabled") + '></div><div class="field"><label for="writeOffReason">Motivo</label><select id="writeOffReason" name="reason" required><option value="Vencimiento">Vencimiento</option><option value="Pérdida">Pérdida</option><option value="Falla de fábrica">Falla de fábrica</option></select></div></div><div class="form-actions"><button type="button" class="button" data-close-dialog="writeOffDialog">Cancelar</button><button type="submit" class="button ghost-danger" ' + (product.stock ? "" : "disabled") + '>Confirmar baja</button></div></form>';
+      document.getElementById("writeOffDialogContent").innerHTML = '<div class="dialog-title"><h3>Dar de baja existencias</h3><button type="button" class="icon-button" data-close-dialog="writeOffDialog" aria-label="Cerrar">×</button></div><p style="margin-top:-6px;color:var(--muted);font-size:12px">' + safe(product.name) + ' · disponibles ' + quantityWithUnit(product.stock, productUnit(product)) + '</p><form id="writeOffForm"><input type="hidden" name="id" value="' + safe(product.id) + '"><div class="form-grid"><div class="field"><label for="writeOffQuantity">Cantidad a dar de baja</label><input id="writeOffQuantity" name="quantity" type="number" ' + quantityInputConstraints(productUnit(product)) + ' max="' + product.stock + '" required ' + (product.stock ? "" : "disabled") + '></div><div class="field"><label for="writeOffReason">Motivo</label><select id="writeOffReason" name="reason" required><option value="Vencimiento">Vencimiento</option><option value="Pérdida">Pérdida</option><option value="Falla de fábrica">Falla de fábrica</option></select></div></div><div class="form-actions"><button type="button" class="button" data-close-dialog="writeOffDialog">Cancelar</button><button type="submit" class="button ghost-danger" ' + (product.stock ? "" : "disabled") + '>Confirmar baja</button></div></form>';
       document.getElementById("writeOffDialog").showModal();
     }
     function openSaleDialog(sale) {
       const currentStatus = sale.status || "successful";
-      const itemOptions = sale.items.map((item, index) => '<option value="' + index + '">' + safe(item.name) + ' · ' + formatQuantity(item.quantity) + ' uds.</option>').join("");
-      const productOptions = state.products.map(product => '<option value="' + safe(product.id) + '">' + safe(product.name) + ' · ' + formatQuantity(product.stock) + ' disponibles</option>').join("");
-      document.getElementById("saleDialogContent").innerHTML = '<div class="dialog-title"><h3>Actualizar venta</h3><button type="button" class="icon-button" data-close-dialog="saleDialog" aria-label="Cerrar">×</button></div><p style="margin-top:-6px;color:var(--muted);font-size:12px">Venta del ' + safe(sale.date) + ' · ' + safe(sale.time) + '</p><form id="saleStatusForm"><input type="hidden" name="id" value="' + safe(sale.id) + '"><div class="field"><label for="saleStatus">Estado</label><select id="saleStatus" name="status"><option value="successful" ' + (currentStatus === "successful" ? "selected" : "") + '>Exitosa</option><option value="exchanged" ' + (currentStatus === "exchanged" ? "selected" : "") + '>Intercambiada</option><option value="returned" ' + (currentStatus === "returned" ? "selected" : "") + '>Devuelta</option><option value="cancelled" ' + (currentStatus === "cancelled" ? "selected" : "") + '>Cancelada</option></select></div><div class="exchange-fields" id="exchangeFields" ' + (currentStatus === "exchanged" ? "" : "hidden") + '><strong style="font-size:12px">Artículo y sustituto</strong><p style="margin:5px 0;color:var(--muted);font-size:10px">El artículo devuelto se suma al inventario y se descuenta el sustituto.</p><div class="form-grid"><div class="field full"><label for="exchangeItem">Artículo que devuelve</label><select id="exchangeItem" name="itemIndex">' + itemOptions + '</select></div><div class="field"><label for="exchangeQuantity">Cantidad devuelta</label><input id="exchangeQuantity" name="itemQuantity" type="number" min="0.01" step="0.01" max="' + (sale.items[0] ? sale.items[0].quantity : 1) + '" value="' + (sale.items[0] ? Math.min(1, sale.items[0].quantity) : 1) + '"></div><div class="field"><label for="replacementProduct">Producto sustituto</label><select id="replacementProduct" name="replacementProduct">' + productOptions + '</select></div><div class="field full"><label for="replacementQuantity">Cantidad sustituta</label><input id="replacementQuantity" name="replacementQuantity" type="number" min="0.01" step="0.01" value="1"></div></div><div class="exchange-difference" id="exchangeDifference"></div></div><div class="form-actions"><button type="button" class="button" data-close-dialog="saleDialog">Cancelar</button><button type="submit" class="button primary">Guardar estado</button></div></form>';
+      const firstItem = sale.items[0];
+      const firstItemUnit = itemUnit(firstItem);
+      const initialReplacement = state.products[0];
+      const itemOptions = sale.items.map((item, index) => '<option value="' + index + '">' + safe(item.name) + ' · ' + quantityWithUnit(item.quantity, itemUnit(item)) + '</option>').join("");
+      const productOptions = state.products.map(product => '<option value="' + safe(product.id) + '">' + safe(product.name) + ' · ' + quantityWithUnit(product.stock, productUnit(product)) + ' disponibles</option>').join("");
+      document.getElementById("saleDialogContent").innerHTML = '<div class="dialog-title"><h3>Actualizar venta</h3><button type="button" class="icon-button" data-close-dialog="saleDialog" aria-label="Cerrar">×</button></div><p style="margin-top:-6px;color:var(--muted);font-size:12px">Venta del ' + safe(sale.date) + ' · ' + safe(sale.time) + '</p><form id="saleStatusForm"><input type="hidden" name="id" value="' + safe(sale.id) + '"><div class="field"><label for="saleStatus">Estado</label><select id="saleStatus" name="status"><option value="successful" ' + (currentStatus === "successful" ? "selected" : "") + '>Exitosa</option><option value="exchanged" ' + (currentStatus === "exchanged" ? "selected" : "") + '>Intercambiada</option><option value="returned" ' + (currentStatus === "returned" ? "selected" : "") + '>Devuelta</option><option value="cancelled" ' + (currentStatus === "cancelled" ? "selected" : "") + '>Cancelada</option></select></div><div class="exchange-fields" id="exchangeFields" ' + (currentStatus === "exchanged" ? "" : "hidden") + '><strong style="font-size:12px">Artículo y sustituto</strong><p style="margin:5px 0;color:var(--muted);font-size:10px">El artículo devuelto se suma al inventario y se descuenta el sustituto.</p><div class="form-grid"><div class="field full"><label for="exchangeItem">Artículo que devuelve</label><select id="exchangeItem" name="itemIndex">' + itemOptions + '</select></div><div class="field"><label for="exchangeQuantity">Cantidad devuelta</label><input id="exchangeQuantity" name="itemQuantity" type="number" ' + quantityInputConstraints(firstItemUnit) + ' max="' + (firstItem ? firstItem.quantity : 1) + '" value="' + (firstItem ? Math.min(1, firstItem.quantity) : 1) + '"></div><div class="field"><label for="replacementProduct">Producto sustituto</label><select id="replacementProduct" name="replacementProduct">' + productOptions + '</select></div><div class="field full"><label for="replacementQuantity">Cantidad sustituta</label><input id="replacementQuantity" name="replacementQuantity" type="number" ' + quantityInputConstraints(initialReplacement ? productUnit(initialReplacement) : "unidad") + ' value="1"></div></div><div class="exchange-difference" id="exchangeDifference"></div></div><div class="form-actions"><button type="button" class="button" data-close-dialog="saleDialog">Cancelar</button><button type="submit" class="button primary">Guardar estado</button></div></form>';
       document.getElementById("saleDialog").showModal();
       updateExchangePreview(sale);
     }
@@ -893,6 +1002,72 @@
         ? "Deuda pendiente de " + paymentCustomer + ": " + money(balance, currentCurrency())
         : "Selecciona un cliente con deuda pendiente.";
     }
+    function changeCreditStatus(creditId, nextStatus) {
+      const credit = state.credits.find(item => item.id === creditId);
+      if (!credit || !["returned", "cancelled"].includes(nextStatus)) return showToast("No encontramos ese fiado o el estado no es válido.", true);
+      if (["returned", "cancelled"].includes(credit.status)) return showToast("Este fiado ya está devuelto o cancelado.", true);
+      if (!Array.isArray(credit.items) || !credit.items.length) return showToast("No se pueden restituir las existencias de este fiado.", true);
+      const hasPayments = Array.isArray(credit.payments) && credit.payments.some(payment => payment && Number(payment.amount) > 0);
+      if (hasPayments) return showToast("Este fiado tiene abonos. Resuélvelos manualmente antes de cambiar su estado.", true);
+      const previousBalance = credit.balance;
+      const previousStatus = credit.status;
+      const previousStatusChangedAt = credit.statusChangedAt;
+      const nextLabel = nextStatus === "returned" ? "devuelto" : "cancelado";
+      if (!window.confirm("¿Marcar el fiado de " + credit.customer + " por " + money(credit.total, currentCurrency()) + " como " + nextLabel + "?\nSe anulará el saldo pendiente y se restituirán los artículos al inventario. No se podrá revertir.")) return;
+      const previousStocks = state.products.map(product => ({ product, stock: product.stock }));
+      credit.items.forEach(item => {
+        const product = state.products.find(entry => entry.id === item.productId);
+        if (product) product.stock = roundQuantity(product.stock + item.quantity);
+      });
+      credit.balance = 0;
+      credit.status = nextStatus;
+      credit.statusChangedAt = new Date().toISOString();
+      if (!saveState()) {
+        credit.balance = previousBalance;
+        if (previousStatus === undefined) delete credit.status;
+        else credit.status = previousStatus;
+        if (previousStatusChangedAt === undefined) delete credit.statusChangedAt;
+        else credit.statusChangedAt = previousStatusChangedAt;
+        previousStocks.forEach(entry => { entry.product.stock = entry.stock; });
+        return;
+      }
+      render();
+      showToast(nextStatus === "returned" ? "Fiado devuelto; se restituyeron las existencias." : "Fiado cancelado; se restituyeron las existencias.");
+    }
+    function deleteCredit(creditId) {
+      const index = state.credits.findIndex(item => item.id === creditId);
+      if (index < 0) return showToast("No encontramos ese fiado.", true);
+      const credit = state.credits[index];
+      if (!Array.isArray(credit.items) || !credit.items.length) return showToast("No se puede eliminar el fiado porque no contiene sus artículos.", true);
+      const alreadyClosed = ["returned", "cancelled"].includes(credit.status);
+      const stockEffect = alreadyClosed
+        ? "Las existencias no cambiarán porque ya fueron restituidas."
+        : "La cantidad se devolverá al inventario.";
+      const paymentEffect = Array.isArray(credit.payments) && credit.payments.length
+        ? " También se eliminarán sus abonos e historial de pagos."
+        : "";
+      const time = credit.time || (credit.timestamp ? new Intl.DateTimeFormat("es-NI", { hour: "2-digit", minute: "2-digit", hour12: true }).format(new Date(credit.timestamp)) : "");
+      const dateAndTime = credit.date + (time ? " · " + time : "");
+      const confirmation = "¿Eliminar este fiado de " + credit.customer + " (" + dateAndTime + ")?\n" +
+        formatSaleItems(credit.items) + " · " + money(credit.total, currentCurrency()) + ".\n" +
+        stockEffect + paymentEffect + " Esta acción no se puede deshacer.";
+      if (!window.confirm(confirmation)) return;
+      const previousStocks = state.products.map(product => ({ product, stock: product.stock }));
+      if (!alreadyClosed) {
+        credit.items.forEach(item => {
+          const product = state.products.find(entry => entry.id === item.productId);
+          if (product) product.stock = roundQuantity(product.stock + item.quantity);
+        });
+      }
+      state.credits.splice(index, 1);
+      if (!saveState()) {
+        state.credits.splice(index, 0, credit);
+        previousStocks.forEach(entry => { entry.product.stock = entry.stock; });
+        return;
+      }
+      render();
+      showToast("Fiado eliminado.");
+    }
     function recordCreditPayment(settleAll) {
       const input = document.getElementById("creditPaymentCustomer");
       const customer = input ? input.value.trim() : "";
@@ -936,7 +1111,7 @@
         return product ? { ...item, product } : null;
       }).filter(Boolean);
       if (!selected.length) return showToast("Agrega al menos un producto a la venta.", true);
-      if (selected.some(item => !validQuantity(item.quantity) || item.quantity > item.product.stock + 0.000001)) return showToast("Revisa las cantidades: deben ser decimales válidos y no superar las existencias.", true);
+      if (selected.some(item => !validProductQuantity(item.quantity, item.product) || item.quantity > item.product.stock + 0.000001)) return showToast("Revisa las cantidades: deben respetar la unidad de medida y no superar las existencias.", true);
       const total = selected.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
       const profit = selected.reduce((sum, item) => sum + (item.product.price - item.product.cost) * item.quantity, 0);
       const currency = currentCurrency();
@@ -950,7 +1125,7 @@
         const now = new Date();
         const credit = {
           id: id(), timestamp: now.toISOString(), date: localDateKey(now), customer,
-          items: selected.map(item => ({ productId: item.productId, name: item.product.name, quantity: item.quantity, unitPrice: item.product.price, unitCost: item.product.cost })),
+          items: selected.map(item => ({ productId: item.productId, name: item.product.name, unit: productUnit(item.product), quantity: item.quantity, unitPrice: item.product.price, unitCost: item.product.cost })),
           total, balance: total, payments: []
         };
         selected.forEach(item => { item.product.stock = roundQuantity(item.product.stock - item.quantity); });
@@ -978,7 +1153,7 @@
         id: id(), timestamp: now.toISOString(), date: localDateKey(now),
         status: "successful", exchangeDifference: 0,
         time: new Intl.DateTimeFormat("es-NI", { hour: "2-digit", minute: "2-digit", hour12: true }).format(now),
-        items: selected.map(item => ({ productId: item.productId, name: item.product.name, quantity: item.quantity, unitPrice: item.product.price, unitCost: item.product.cost })),
+        items: selected.map(item => ({ productId: item.productId, name: item.product.name, unit: productUnit(item.product), quantity: item.quantity, unitPrice: item.product.price, unitCost: item.product.cost })),
         total, profit, received: amount * (currency === "USD" ? state.exchangeRate : 1),
         receivedCurrency: currency,
         change: Math.max(0, amount * (currency === "USD" ? state.exchangeRate : 1) - total),
@@ -1000,10 +1175,10 @@
       const line = cart.find(item => item.productId === productId);
       const quantity = Number(value);
       if (!product || !line) return;
-      if (!validQuantity(quantity)) {
-        showToast("Ingresa una cantidad mayor que cero con hasta dos decimales.", true);
+      if (!validProductQuantity(quantity, product)) {
+        showToast(productUnit(product) === "unidad" ? "Este producto se vende por unidades enteras." : "Ingresa una cantidad mayor que cero con hasta dos decimales.", true);
       } else if (quantity > product.stock + 0.000001) {
-        showToast("Solo quedan " + formatQuantity(product.stock) + " unidades de " + product.name + ".", true);
+        showToast("Solo quedan " + quantityWithUnit(product.stock, productUnit(product)) + " de " + product.name + ".", true);
       } else {
         line.quantity = roundQuantity(quantity);
       }
@@ -1015,8 +1190,9 @@
       if (!product) return;
       const line = cart.find(item => item.productId === productId);
       const next = roundQuantity(line ? line.quantity + delta : Math.min(delta, product.stock));
-      if (next > product.stock + 0.000001) return showToast("Solo quedan " + formatQuantity(product.stock) + " unidades de " + product.name + ".", true);
+      if (next > product.stock + 0.000001) return showToast("Solo quedan " + quantityWithUnit(product.stock, productUnit(product)) + " de " + product.name + ".", true);
       if (next <= 0) cart = cart.filter(item => item.productId !== productId);
+      else if (!validProductQuantity(next, product)) return showToast("Este producto se vende por unidades enteras.", true);
       else if (line) line.quantity = next;
       else cart.push({ productId, quantity: roundQuantity(Math.min(1, product.stock)) });
       render();
@@ -1033,28 +1209,35 @@
         event.preventDefault();
         return openCloudDialog();
       }
+      if (target.dataset.action === "download-local-backup") {
+        const workspace = workspaceKey();
+        if (!workspace) return showToast("No hay un código de empresa guardado para buscar la copia local.", true);
+        let stored;
+        try {
+          stored = localStorage.getItem(stateStorageKey(workspace));
+        } catch (error) {
+          console.error("No se pudo leer la copia local.", error);
+          return showToast("No se pudo leer la copia local de datos.", true);
+        }
+        if (!stored) return showToast("No se encontró una copia local para este código de empresa.", true);
+        let localData;
+        try {
+          localData = JSON.parse(stored);
+        } catch (error) {
+          console.error("La copia local no contiene JSON válido.", error);
+          return showToast("La copia local está dañada y no se puede respaldar.", true);
+        }
+        if (!localData || !Array.isArray(localData.products) || !Array.isArray(localData.sales) || !Array.isArray(localData.purchases) || (localData.credits !== undefined && !Array.isArray(localData.credits))) {
+          return showToast("La copia local no tiene el formato esperado.", true);
+        }
+        return downloadStateBackup({ ...blankState, ...localData }, workspace);
+      }
       if (target.dataset.cloudAction === "logout") {
         if (firebaseAuth) firebaseAuth.signOut().then(() => {
           showAuthGate("Sesión cerrada. Inicia sesión para continuar.");
         }).catch(error => {
           console.error(error);
           showToast("No se pudo cerrar la sesión.", true);
-        });
-        return;
-      }
-      if (target.dataset.cloudAction === "download") {
-        if (!firebaseDatabase || !firebaseAuth || !firebaseAuth.currentUser || !currentWorkspace) return showToast("Primero inicia sesión.", true);
-        firebaseDatabase.ref("cuenta-clara-workspaces/" + currentWorkspace + "/state").once("value").then(snapshot => {
-          const remote = snapshot.val();
-          if (!remote) return showToast("No hay datos guardados en la nube para este código.", true);
-          state = { ...blankState, ...remote };
-          localStorage.setItem(stateStorageKey(currentWorkspace), JSON.stringify(state));
-          render();
-          setSyncStatus("Datos sincronizados", "connected");
-          showToast("Datos descargados y actualizados.");
-        }).catch(error => {
-          console.error(error);
-          showToast("No se pudieron descargar los datos.", true);
         });
         return;
       }
@@ -1070,6 +1253,8 @@
       }
       if (target.dataset.closeDialog) return closeDialog(target.dataset.closeDialog);
       if (target.dataset.payCredit) return openCreditPaymentDialog(target.dataset.payCredit);
+      if (target.dataset.creditStatus) return changeCreditStatus(target.dataset.creditId, target.dataset.creditStatus);
+      if (target.dataset.deleteCredit) return deleteCredit(target.dataset.deleteCredit);
       if (target.dataset.action === "open-credit-payment") return openCreditPaymentDialog("");
       if (target.dataset.action === "pay-credit-full") return recordCreditPayment(true);
       if (target.dataset.action === "toggle-credit-mode") {
@@ -1158,6 +1343,19 @@
 
     document.addEventListener("change", event => {
       if (event.target.dataset.cartQuantity) return setCartQuantity(event.target.dataset.cartQuantity, event.target.value);
+      if (event.target.id === "productUnit") {
+        const unit = event.target.value;
+        document.getElementById("productCostUnit").textContent = unitName(unit, 1);
+        document.getElementById("productPriceUnit").textContent = unitName(unit, 1);
+      }
+      if (event.target.id === "purchaseProduct") {
+        const product = state.products.find(item => item.id === event.target.value);
+        const quantityInput = document.getElementById("purchaseQuantity");
+        if (product && quantityInput) {
+          updateQuantityInputConstraints(quantityInput, productUnit(product));
+          if (quantityInput.value && !validProductQuantity(Number(quantityInput.value), product)) quantityInput.value = "";
+        }
+      }
       if (event.target.id === "displayCurrency") render();
       if (event.target.id === "creditPaymentCustomer") updateCreditPaymentBalance();
       if (event.target.id === "reportDate") {
@@ -1173,10 +1371,21 @@
         const selectedItem = sale && sale.items[Number(event.target.value)];
         const quantityInput = document.getElementById("exchangeQuantity");
         if (selectedItem && quantityInput) {
-          quantityInput.max = selectedItem.quantity;
-          quantityInput.value = Math.min(Number(quantityInput.value) || Math.min(1, selectedItem.quantity), selectedItem.quantity);
+          updateQuantityInputConstraints(quantityInput, itemUnit(selectedItem), selectedItem.quantity);
+          const currentQuantity = Number(quantityInput.value);
+          quantityInput.value = validQuantityForUnit(currentQuantity, itemUnit(selectedItem))
+            ? Math.min(currentQuantity, selectedItem.quantity)
+            : Math.min(1, selectedItem.quantity);
         }
         if (sale) updateExchangePreview(sale);
+      }
+      if (event.target.id === "replacementProduct") {
+        const product = state.products.find(item => item.id === event.target.value);
+        const quantityInput = document.getElementById("replacementQuantity");
+        if (product && quantityInput) {
+          updateQuantityInputConstraints(quantityInput, productUnit(product));
+          if (quantityInput.value && !validProductQuantity(Number(quantityInput.value), product)) quantityInput.value = "";
+        }
       }
       if (["replacementProduct", "exchangeQuantity", "replacementQuantity"].includes(event.target.id)) {
         const saleIdInput = document.querySelector('#saleStatusForm input[name="id"]');
@@ -1221,6 +1430,7 @@
         const form = new FormData(event.target);
         const workspace = normalizeWorkspace(form.get("workspace"));
         const authMessage = document.getElementById("authMessage");
+        authGateError = "";
         if (!workspace) {
           if (authMessage) authMessage.textContent = "Ingresa un código de empresa válido.";
           return;
@@ -1282,11 +1492,13 @@
         const existing = productId ? state.products.find(item => item.id === productId) : null;
         if (productId && !existing) return showToast("No encontramos ese producto para editar.", true);
         const name = String(form.get("name")).trim();
+        const unit = String(form.get("unit") || "");
+        if (!["unidad", "litro", "libra"].includes(unit)) return showToast("Selecciona una unidad de medida válida.", true);
         if (state.products.some(item => item.id !== productId && item.name.toLocaleLowerCase("es") === name.toLocaleLowerCase("es"))) return showToast("Ya existe un producto con ese nombre.", true);
         const product = {
           id: productId || id(), name, sku: String(form.get("sku") || "").trim(),
           stock: existing ? existing.stock : 0,
-          cost, price, createdAt: existing ? existing.createdAt : new Date().toISOString()
+          unit, cost, price, createdAt: existing ? existing.createdAt : new Date().toISOString()
         };
         if (!Number.isFinite(product.stock) || product.stock < 0) return showToast("Las existencias deben ser un número mayor o igual que cero.", true);
         if (existing) state.products[state.products.indexOf(existing)] = product;
@@ -1303,19 +1515,20 @@
       if (event.target.getAttribute("id") === "purchaseForm") {
         event.preventDefault();
         const product = state.products.find(item => item.id === document.getElementById("purchaseProduct").value);
-        const quantity = Number(document.getElementById("purchaseQuantity").value);
+        const enteredQuantity = Number(document.getElementById("purchaseQuantity").value);
         const costInput = Number(document.getElementById("purchaseCost").value);
         const supplier = document.getElementById("purchaseSupplier").value.trim();
         const purchaseDate = document.getElementById("purchaseDate").value;
-        if (!product || !Number.isInteger(quantity) || quantity <= 0 || !Number.isFinite(costInput) || costInput < 0 || !supplier || !purchaseDate) return showToast("Revisa el producto, proveedor, fecha, cantidad y costo.", true);
+        if (!product || !validProductQuantity(enteredQuantity, product) || !Number.isFinite(costInput) || costInput < 0 || !supplier || !purchaseDate) return showToast("Revisa el producto, proveedor, fecha y cantidad: debe respetar su unidad de medida.", true);
+        const quantity = roundQuantity(enteredQuantity);
         const currency = currentCurrency();
         const newCost = costInput * (currency === "USD" ? state.exchangeRate : 1);
         const previous = { stock: product.stock, cost: product.cost };
         product.cost = (product.cost * product.stock + newCost * quantity) / (product.stock + quantity);
-        product.stock += quantity;
+        product.stock = roundQuantity(product.stock + quantity);
         const now = new Date();
         const purchase = {
-          id: id(), productId: product.id, productName: product.name, quantity,
+          id: id(), productId: product.id, productName: product.name, unit: productUnit(product), quantity,
           unitCost: newCost, supplier, note: document.getElementById("purchaseNote").value.trim(),
           timestamp: now.toISOString(), date: purchaseDate,
           time: new Intl.DateTimeFormat("es-NI", { hour: "2-digit", minute: "2-digit", hour12: true }).format(now)
@@ -1328,7 +1541,7 @@
           return;
         }
         render();
-        showToast("Compra guardada. Se agregaron " + quantity + " unidades.");
+        showToast("Compra guardada. Se agregaron " + quantityWithUnit(quantity, productUnit(product)) + ".");
       }
       if (event.target.getAttribute("id") === "writeOffForm") {
         event.preventDefault();
@@ -1336,8 +1549,8 @@
         const product = state.products.find(item => item.id === form.get("id"));
         const quantity = Number(form.get("quantity"));
         const reason = String(form.get("reason") || "");
-        if (!product || !validQuantity(quantity) || quantity > product.stock + 0.000001 || !["Vencimiento", "Pérdida", "Falla de fábrica"].includes(reason)) {
-          return showToast("Revisa la cantidad y el motivo de la baja.", true);
+        if (!product || !validProductQuantity(quantity, product) || quantity > product.stock + 0.000001 || !["Vencimiento", "Pérdida", "Falla de fábrica"].includes(reason)) {
+          return showToast("Revisa la cantidad según la unidad de medida y el motivo de la baja.", true);
         }
         const previousStock = product.stock;
         const now = new Date();
@@ -1374,8 +1587,8 @@
           const enteredReplacementQuantity = Number(form.get("replacementQuantity"));
           const replacement = state.products.find(product => product.id === form.get("replacementProduct"));
           const returnedProduct = item && state.products.find(product => product.id === item.productId);
-          if (!item || !returnedProduct || !replacement || !validQuantity(enteredQuantity) || enteredQuantity > item.quantity + 0.000001 || !validQuantity(enteredReplacementQuantity)) {
-            return showToast("Revisa el artículo y las cantidades del cambio.", true);
+          if (!item || !returnedProduct || !replacement || !validQuantityForUnit(enteredQuantity, itemUnit(item)) || enteredQuantity > item.quantity + 0.000001 || !validProductQuantity(enteredReplacementQuantity, replacement)) {
+            return showToast("Revisa el artículo y las cantidades según sus unidades de medida.", true);
           }
           const quantity = roundQuantity(enteredQuantity);
           const replacementQuantity = roundQuantity(enteredReplacementQuantity);
@@ -1393,7 +1606,7 @@
           if (quantity >= item.quantity - 0.000001) sale.items.splice(itemIndex, 1);
           else sale.items[itemIndex] = { ...item, quantity: roundQuantity(item.quantity - quantity) };
           sale.items.push({
-            productId: replacement.id, name: replacement.name, quantity: replacementQuantity,
+            productId: replacement.id, name: replacement.name, unit: productUnit(replacement), quantity: replacementQuantity,
             unitPrice: replacement.price, unitCost: replacement.cost
           });
           sale.total += difference;
