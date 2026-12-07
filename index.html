@@ -692,9 +692,20 @@
       return {
         salesCount: sales.length,
         sold: sales.reduce((sum, sale) => sum + sale.total, 0),
-        profit: sales.reduce((sum, sale) => sum + sale.profit, 0),
+        profit: sales.reduce((sum, sale) => sum + saleProfit(sale), 0),
         units: sales.reduce((sum, sale) => sum + sale.items.reduce((n, item) => n + item.quantity, 0), 0)
       };
+    }
+    function saleProfit(sale) {
+      const items = Array.isArray(sale.items) ? sale.items : [];
+      const hasCostDetails = items.length > 0 && items.every(item =>
+        item.unitPrice != null && item.unitCost != null && item.quantity != null &&
+        Number.isFinite(Number(item.unitPrice)) && Number.isFinite(Number(item.unitCost)) && Number.isFinite(Number(item.quantity))
+      );
+      if (!hasCostDetails) return Number(sale.profit) || 0;
+      return items.reduce((sum, item) =>
+        sum + (Number(item.unitPrice) - Number(item.unitCost)) * Number(item.quantity), 0
+      );
     }
     function creditProfit(credit) {
       return credit.items.reduce((sum, item) => sum + ((Number(item.unitPrice) || 0) - (Number(item.unitCost) || 0)) * (Number(item.quantity) || 0), 0);
@@ -896,7 +907,7 @@
       const totals = totalsFor(reportDate);
       const creditTotals = creditTotalsFor(reportDate);
       const sales = state.sales.filter(sale => sale.date === reportDate && ["successful", "exchanged"].includes(sale.status || "successful")).sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-      const rows = sales.length ? sales.map(sale => '<tr><td>' + safe(sale.time) + '</td><td>' + safe(formatSaleItems(sale.items)) + '</td><td>' + money(sale.total, currency) + '</td><td>' + money(sale.profit, currency) + '</td><td>' + money(sale.exchangeDifference || 0, currency) + '</td><td>' + money(sale.received, currency) + '</td><td>' + money(sale.change, currency) + '</td><td>' + safe(sale.paymentMethod) + '</td></tr>').join("") : '<tr><td colspan="8" class="empty">No hay ventas exitosas en esta fecha.</td></tr>';
+      const rows = sales.length ? sales.map(sale => '<tr><td>' + safe(sale.time) + '</td><td>' + safe(formatSaleItems(sale.items)) + '</td><td>' + money(sale.total, currency) + '</td><td>' + money(saleProfit(sale), currency) + '</td><td>' + money(sale.exchangeDifference || 0, currency) + '</td><td>' + money(sale.received, currency) + '</td><td>' + money(sale.change, currency) + '</td><td>' + safe(sale.paymentMethod) + '</td></tr>').join("") : '<tr><td colspan="8" class="empty">No hay ventas exitosas en esta fecha.</td></tr>';
       const credits = state.credits.filter(credit => credit.date === reportDate && !["returned", "cancelled"].includes(credit.status)).sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""));
       const creditRows = credits.length ? credits.map(credit => '<tr><td>' + safe(credit.customer) + '</td><td>' + safe(formatSaleItems(credit.items)) + '</td><td>' + money(credit.total, currency) + '</td><td>' + money(creditProfit(credit), currency) + '</td><td>' + money(creditBalance(credit), currency) + '</td><td>' + (creditBalance(credit) <= 0.000001 ? '<span class="sale-status successful">Pagado</span>' : '<span class="sale-status returned">Pendiente</span>') + '</td></tr>').join("") : '<tr><td colspan="6" class="empty">No hay fiados registrados en esta fecha.</td></tr>';
       const outstandingForDate = credits.reduce((sum, credit) => sum + creditBalance(credit), 0);
@@ -1524,7 +1535,11 @@
         const currency = currentCurrency();
         const newCost = costInput * (currency === "USD" ? state.exchangeRate : 1);
         const previous = { stock: product.stock, cost: product.cost };
-        product.cost = (product.cost * product.stock + newCost * quantity) / (product.stock + quantity);
+        const newAverageCost = (product.cost * product.stock + newCost * quantity) / (product.stock + quantity);
+        if (newAverageCost > product.price) {
+          return showToast("La compra elevaría el costo promedio por encima del precio de venta. Ajusta el precio o el costo de compra.", true);
+        }
+        product.cost = newAverageCost;
         product.stock = roundQuantity(product.stock + quantity);
         const now = new Date();
         const purchase = {
